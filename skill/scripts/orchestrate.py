@@ -1231,8 +1231,19 @@ def cmd_contract_review(a) -> int:
             print(f"\n另有 {len(hints)} 条非拦路提示：")
             for p in hints:
                 print(f"· {p}")
-        print(f"\n退回：contract-draft {a.node} ... --force")
-        return 4
+        print()
+        print("## 这不是失败，是**一次正常的驳回**")
+        print()
+        print("下一步（二选一）：")
+        print(f"  A. 改完再交：contract-draft {a.node} ... --force → contract-review")
+        print(f"  B. 正式驳回：contract-reject {a.node} --by <谁> \\")
+        print(f"         --why \"P0: 具体问题|P1: 具体问题\"")
+        print()
+        print("注意 B 的 exit=0 —— 驳回是流转，不是错误。")
+        # 退回 5 而不是 4：4 表示"状态机非法迁移"，5 表示"形式不合规"。
+        # 但更重要的是：**调用方不该把 5 当成整轮中止**，
+        # 上面这段文字明确说了下一步怎么走。
+        return 5
 
     # 形式通过 → 自动推进到 review（等用户批准）
     if n.get("state") == "draft":
@@ -2597,6 +2608,76 @@ def cmd_adopt(a) -> int:
     return 0
 
 
+def cmd_contract_reject(a) -> int:
+    """
+    **驳回**契约草案，退回 draft。这是一条正常流转路径，不是错误。
+
+    为什么单独做成命令（2026-12-06）：
+      原来只能靠 `contract-review` 返回 exit=4 来表示"有问题"。
+      但 exit=4 在流程上是"失败"，脚本看到就会中止整轮 ——
+      结果是：**一次正常的驳回，变成了整轮中断。**
+
+    这条抄的是 Edict 三省六部的「门下省封驳」：
+      **封驳是架构的一部分，不是异常处理。**
+      驳回 → 改 → 再交，是设计好的循环，不是出错重试。
+
+    所以要区分两件事：
+      · 机器筛出问题 → contract-review 报问题，但**你可以接着 reject**
+      · 人/上级驳回    → contract-reject，正常流转，exit=0
+
+    驳回必须写清 P0/P1，否则下一轮它不知道改什么。
+    """
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+
+    cur = n.get("state", "draft")
+    # 驳回的语义：把这份草案退回去。
+    # 能驳回的状态 = {draft, review, rejected}
+    #   · draft     —— 还没交审，直接退回（等价"继续改"）
+    #   · review    —— 交了被驳回（主要场景）
+    #   · rejected  —— 已经驳回过的，再驳回一次只是更新原因
+    # 不能驳回：active（已生效，要改得走 contract-draft --force）
+    #
+    # 踩过的坑：第一版用 `"draft" not in VALID[cur]` 判断，
+    # 而 VALID["draft"] = {review, rejected} 里没有 draft 自身，
+    # 导致 "draft 不能驳回" —— 逻辑反了。
+    REJECTABLE = {"draft", "review", "rejected"}
+    if cur not in REJECTABLE:
+        return die(4, f"[拒绝] {cur} 不能驳回",
+                   "       只有 draft / review / rejected 能驳回。",
+                   f"       {cur} 已生效，要改：contract-draft {a.node} ... --force")
+
+    # 驳回必须写清原因，否则下一轮无从下手
+    reasons = _list_arg(a.why, "|")
+    if not reasons or not any(len(x) >= 8 for x in reasons):
+        return die(5, "[拒绝] 驳回必须写 --why，且每条至少 8 个字",
+                   "       格式：--why \"P0: 漏了 .h 声明|P1: 判据不可证伪\"",
+                   "       不写清原因，下一轮它不知道改什么。")
+
+    n["state"] = "draft"
+    n.setdefault("review_log", []).append({
+        "at": now(), "action": "reject", "by": a.by or "reviewer",
+        "from": cur, "reasons": reasons,
+    })
+    n["reject_count"] = int(n.get("reject_count") or 0) + 1
+    jsave(STATE, d)
+
+    print(f"OK  [{a.node}] {cur} → **draft**（驳回，第 {n['reject_count']} 次）")
+    print(f"    驳回人：{a.by or 'reviewer'}")
+    print(f"    必须改的 {len(reasons)} 条：")
+    for i, r in enumerate(reasons, 1):
+        print(f"      {i}. {r}")
+    print()
+    print("注意：这是**正常流转**，不是失败。改完直接 contract-review 再交。")
+    if n["reject_count"] >= 3:
+        print()
+        print(f"⚠ 已驳回 {n['reject_count']} 次 —— 说明契约起草有系统性问题。")
+        print(f"   建议：不要继续改，重新想清楚要做什么（或拆小）。")
+    return 0
+
+
 def cmd_contract_show(a) -> int:
     d = jload(STATE, {"nodes": {}})
     n = d.get("nodes", {}).get(a.node)
@@ -2900,6 +2981,14 @@ def main() -> int:
     p.add_argument("node")
     p.add_argument("--base", default=None, help="工作目录根（与 contract-draft 一致）")
     p.set_defaults(fn=cmd_contract_review)
+
+    p = sub.add_parser("contract-reject",
+                       help="驳回契约退回 draft（正常流转，不是错误）")
+    p.add_argument("node")
+    p.add_argument("--why", required=True,
+                   help="必须改什么，用 | 分隔多条，如 \"P0: 漏了 .h|P1: 判据不可证伪\"")
+    p.add_argument("--by", default="reviewer", help="谁驳回的")
+    p.set_defaults(fn=cmd_contract_reject)
 
     p = sub.add_parser("contract-active",
                        help="批准转 active（用户批，或 Agent 自批但留痕有上限）")

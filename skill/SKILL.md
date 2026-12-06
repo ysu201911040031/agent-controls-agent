@@ -99,7 +99,37 @@ draft ──▶ review ──批准──▶ active
 **唯一保留的硬闸门**：**真不可逆**（`push --force` / `reset --hard` / `drop table`）
 → **exit=8，必须人批**。
 
-### 3 做不了的**跳过留档**，不要停下等人
+### 3 **驳回是正常流转，不是失败**
+
+```bash
+python scripts/orchestrate.py contract-reject <节点> \
+    --why "P0: 漏了 .h 声明|P1: 判据 x|y 不可证伪"
+```
+
+**`exit=0`** —— 驳回成功就是成功。
+
+**为什么单独做成命令**：
+
+原来只能靠 `contract-review` 返回 `exit=4` 表示"有问题"。
+但脚本看到 `exit=4` 会**中止整轮** —— 一次正常的驳回变成了流程中断。
+
+这条抄的是 Edict 三省六部的「门下省封驳」：
+**封驳是架构的一部分，不是异常处理。**
+驳回 → 改 → 再交，是设计好的循环。
+
+**退出码语义（改过，别再弄混）**：
+
+| 码 | 含义 | 调用方该怎么做 |
+|---|---|---|
+| 0 | 成功（含**驳回成功**） | 继续 |
+| 4 | **状态机非法迁移**（如 active → review） | 停下，这是逻辑错 |
+| 5 | 形式不合规 / 缺理由 | **不算失败**，按提示改完再交 |
+
+**驳回必须写清 `--why`**（每条 ≥8 字，用 `|` 分隔），否则下一轮不知道改什么。
+
+**驳回 3 次会提示**：说明起草有系统性问题，该重想而不是继续改。
+
+### 4 做不了的**跳过留档**，不要停下等人
 
 ```bash
 python scripts/orchestrate.py skip <节点> --item "btn_x" \
@@ -123,7 +153,7 @@ python scripts/orchestrate.py unskip <节点> --item "btn_x"   # 后续做掉了
 **跳过 ≠ 失败。跳过 = 记一笔、继续做下一件。**
 收工时 `work-check` 会把它们列进未闭环清单。
 
-### 4 动手前开**独立 worktree**，别在主仓库改
+### 5 动手前开**独立 worktree**，别在主仓库改
 
 ```bash
 python scripts/orchestrate.py workspace <节点> --repo <主仓库> --allow-dirty
@@ -153,7 +183,7 @@ python scripts/orchestrate.py workspace-check <节点>
 python scripts/orchestrate.py workspace-drop <节点> --force
 ```
 
-### 5 **两振出局**：同一类错误两次就丢分支，别试第三次
+### 6 **两振出局**：同一类错误两次就丢分支，别试第三次
 
 来自 ZeroLabs 的 2-Strike Triage Rule：
 
@@ -164,7 +194,7 @@ python scripts/orchestrate.py workspace-drop <节点> --force
 
 **理由**：第三次几乎必然还是失败，而每次重试都在烧 token。
 
-### 6 预算硬上限：**turn ≤15 / token ≤50k**
+### 7 预算硬上限：**turn ≤15 / token ≤50k**
 
 ```bash
 python scripts/orchestrate.py budget <节点> --add-turns 3 --add-tokens 12000
@@ -180,7 +210,7 @@ python scripts/orchestrate.py budget <节点> --add-turns 3 --add-tokens 12000
 
 业界一句话：**「多智能体系统的失控不是质量事故，是账单事故。」**
 
-### 7 回收必须交**结构化回收单**，不收散文
+### 8 回收必须交**结构化回收单**，不收散文
 
 ```bash
 python scripts/orchestrate.py receipt <节点> --file receipt.json
@@ -209,7 +239,7 @@ python scripts/orchestrate.py receipt-schema      # 看模板
 
 **联动**：`not_done` 自动转成跳过留档；`budget` 自动记进预算。
 
-### 8 检查点：可回滚，且基线的永远不会被裁掉
+### 9 检查点：可回滚，且基线的永远不会被裁掉
 
 ```bash
 python scripts/orchestrate.py checkpoint <节点> --label base --note "契约批准后"
@@ -227,7 +257,7 @@ python scripts/orchestrate.py rollback <节点> --to base --force
 > 为什么不合并成一件事：元数据回滚和文件回滚是两种风险，
 > 混在一起会让人不敢用。
 
-### 9 状态分三层，执行方不能直接改正式
+### 10 状态分三层，执行方不能直接改正式
 
 | 层 | 谁能写 | 内容 |
 |---|---|---|
@@ -247,7 +277,7 @@ python scripts/orchestrate.py adopt <节点> --id P1
 **但为了不卡死**，`propose --auto-adopt` 可当场采纳，条件是：
 只增路径 / 写清 `--why` / **不含删除**（含删除 → exit=8 必须人工采纳）。
 
-### 10 条款分三档，不是一律"不许"
+### 11 条款分三档，不是一律"不许"
 
 | 档 | 违反后果 | 判据 |
 |---|---|---|
@@ -257,7 +287,7 @@ python scripts/orchestrate.py adopt <节点> --id P1
 
 **全都硬** → 执行方遇到例外只能偷偷违反；**全都软** → 等于没约束。
 
-### 11 违反🟡条款：三条证据 + 多方商讨 + **验收才算数**
+### 12 违反🟡条款：三条证据 + 多方商讨 + **验收才算数**
 
 三条证据（缺一条按🔴算违规）：
 1. `reasons` — 为什么必须违反（不许"我觉得更好"）
@@ -269,7 +299,7 @@ python scripts/orchestrate.py adopt <节点> --id P1
 
 **登记 ≠ 批准**：登记只是"我说了"，审核方验收才是"允许"。
 
-### 12 分数不是排行榜，是**授权阈值**
+### 13 分数不是排行榜，是**授权阈值**
 
 | 分数 | 后果 |
 |---|---|
@@ -280,7 +310,7 @@ python scripts/orchestrate.py adopt <节点> --id P1
 
 **没有后果的扣分是装饰。** 所以分数必须接进派单闸门。
 
-### 13 先拆子代理，再考虑新开会话
+### 14 先拆子代理，再考虑新开会话
 
 ```
 任务太大 → 先拆子代理（每个 5~10 步）
@@ -290,7 +320,7 @@ python scripts/orchestrate.py adopt <节点> --id P1
 
 **拆比新开便宜约 3 倍。** "装不下"可以拆，"该忘掉"才必须新开。
 
-### 14 **同一轮内允许增补路径，不允许删减**
+### 15 **同一轮内允许增补路径，不允许删减**
 
 执行方动手后常发现契约漏了文件 —— 改 `.cpp` 删了槽，必然要动 `.h` 声明。
 这时如果要求"改契约 → 重新走 draft→review→active"，**整轮会卡死**。
@@ -314,7 +344,7 @@ python scripts/orchestrate.py contract-extend <节点> \
 
 **换轮（只读 → 改代码）仍然必须用户重新批准** —— 那是风险等级跃变。
 
-### 15 **动手前先建工作目录**（六个固定子目录）
+### 16 **动手前先建工作目录**（六个固定子目录）
 
 ```bash
 python scripts/orchestrate.py work-init <节点名>
@@ -348,7 +378,7 @@ python scripts/orchestrate.py work-check <节点名>
 > **一个设计取舍**：目录里放**人看的**，`state.json` 里放**机器判的**。
 > 写入时双向生成，不让人手抄 —— 否则两处真相一定不一致。
 
-### 16 **结论要自带可复现依据**（不靠"再派一个 agent 去核实"）
+### 17 **结论要自带可复现依据**（不靠"再派一个 agent 去核实"）
 
 ```bash
 python scripts/orchestrate.py claim <节点> \
@@ -661,6 +691,18 @@ python scripts/orchestrate.py trust <agent>         # 看历史
 
 ## 变更记录
 
+- v1.10 (2026-12-06)：**驳回改成正常流转**（用户：可以）。
+  - **增** `contract-reject`：驳回退回 draft，**exit=0**（不是失败）。
+    起因：原来只能靠 `contract-review` 返回 4 表示"有问题"，
+    但脚本看到 4 会中止整轮 —— 一次正常驳回变成流程中断。
+  - **改** `contract-review` 的退出码：4（非法迁移）→ **5**（形式不合规），
+    并在输出里明确写「这不是失败，是一次正常的驳回」+ 两条下一步。
+  - **依据**：Edict 三省六部的「门下省封驳」——
+    **封驳是架构的一部分，不是异常处理。**
+  - **修** `contract-reject` 的状态判断反了：我用 `"draft" not in VALID[cur]`
+    判断，而 `VALID["draft"] = {review, rejected}` 里没有 draft 自身，
+    导致"draft 不能驳回"。改成显式 `REJECTABLE = {draft, review, rejected}`。
+  - **实测 15/15**
 - v1.9 (2026-12-06)：**补 P2/P3**（用户：做p2和p3）。
   - **P2 · `receipt` 结构化回收单**：六字段（status/changed/evidence/
     not_done/next/budget），缺字段或 `evidence` 没命令都拒收（exit=5）。
