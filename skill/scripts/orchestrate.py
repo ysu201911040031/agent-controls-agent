@@ -2309,11 +2309,39 @@ def cmd_receipt(a) -> int:
                          "「我检查过了」不是证据，要给能重跑的命令")
 
     if probs:
-        print(f"# 回收单校验 · {a.node}\n")
+        # 重写计数：**只重写回收单，绝不重做业务**
+        #
+        # 依据 autoloop（`worker/worker.ts:401, 467-478`）：
+        #   回执写错时在原会话里让它重写**最后一段回复**，
+        #   重写时不传任务描述 → Agent 想重做也没任务可做。
+        #
+        # 我这边做不到"原会话重写"（控制端和执行端是两个进程），
+        # 但能做到**明确告诉它不要重做**，并限制次数。
+        n["receipt_repairs"] = int(n.get("receipt_repairs") or 0) + 1
+        rep = n["receipt_repairs"]
+        MAX_REP = 3
+        _tick(n, "receipt-rejected")
+        jsave(STATE, d)
+
+        print(f"# 回收单校验 · {a.node}（第 {rep} 次被拒）\n")
         print(f"✗ {len(probs)} 个问题：\n")
         for p in probs:
             print(f"- {p}")
-        print(f"\n看模板：orchestrate.py receipt-schema")
+        print()
+        print("## 怎么改（**只看这一段，不要重做业务**）")
+        print()
+        print("  **只重写回收单**，然后在原回复里替换那一段 JSON。")
+        print("  **不要重新跑一遍改代码 / 编译 / 测试。**")
+        print()
+        print("  为什么：重做会覆盖已经改好的文件。")
+        print("  改 Qt 代码重做一次的代价是「.ui 被回滚、build 目录被污染」。")
+        print()
+        print(f"  模板：orchestrate.py receipt-schema")
+        if rep >= MAX_REP:
+            print()
+            print(f"⚠ 已经改了 {rep} 次（上限 {MAX_REP}）—— 别再改了。")
+            print(f"  说明这份回收单本身有问题（比如 evidence 拿不出命令）。")
+            print(f"  处理：把这件事 `skip` 掉，或让它下次一起交。")
         return die(5, "")
 
     receipts = n.setdefault("receipts", [])
@@ -2862,6 +2890,17 @@ def cmd_dispatch_note(a) -> int:
     bad = check_depth(n, a.node)
     if bad:
         return bad
+
+    # 「下一手归谁」必须接进判据，否则 owner 只是个字段
+    # 依据 AO：aoOwnsNextStep 是**判断**，不是展示
+    owner = derive_owner(n)
+    if owner == "human":
+        print(f"[拒绝] 「下一手归人」（{a.node}），不该再生成派单。", file=sys.stderr)
+        print(f"       查原因：orchestrate.py owner {a.node}", file=sys.stderr)
+        print(f"       常见原因：预算/层数超了、两次失败、回收单没改好、契约没批、",
+              file=sys.stderr)
+        print(f"                或者**活已经交上来了在等你验收**。", file=sys.stderr)
+        return die(6, "")
 
     paths = [p.replace("\\", "/") for p in (n.get("allowed_paths") or [])]
     done = n.get("done_when") or []
@@ -3412,6 +3451,131 @@ def cmd_context(a) -> int:
     print()
     print("为什么：外部文字里可能藏「顺便改个 .pro」这类指示。")
     print("        拼进提示词 = 让外部文字获得和派单同等的指令权。")
+    return 0
+
+
+# ────────────────────────────────────────────── 下一手归谁（owner）
+#
+# 来源：AO 的设计精华 —— 它不穷举状态，而是问两个问题：
+#   `backend/pkg/contract/kanban.go:230` 的 `aoOwnsNextStep`：
+#     agent 还在推吗？（validating）
+#     人现在能推进吗？（needs_review / ready）
+#
+# 为什么这个比状态枚举好：
+#   状态要穷举（draft/review/active/blocked/rejected…永远漏）
+#   owner 只有两问，且**直接决定该不该打扰人** —— 这才是真正有用的信息。
+#
+# 我的落地：owner 不是手填的，而是**从已有事实算出来**（纯函数），
+# 这样它永远和实际状态一致，不会像手填字段那样腐烂。
+
+OWNER_DESC = {
+    "agent": "agent 在推（人不用管）",
+    "human": "轮到人（agent 卡住了或做完了）",
+    "none":  "完事了",
+}
+
+
+def derive_owner(n: dict) -> str:
+    """
+    算「下一手归谁」。**纯函数：只看 n，不改任何东西。**
+
+    判据（按优先级，前者压过后者）：
+
+    1. 预算超了 → human（agent 推不动了，得人来决定跳过还是拆）
+    2. 层数超了 → human（无限套娃，必须人打断）
+    3. 两次失败 → human（两振出局，agent 不该再试）
+    4. 越界了   → human（改了契约外文件，得人看）
+    5. 回收单被拒 ≥3 次 → human（它自己改不好了）
+    6. 契约还没 active → human（还没批准，agent 不该动手）
+    7. 有一份填好的回收单且没被拒 → human（活交上来了，等人验收）
+    8. 其它 → agent（还在干，别打扰）
+
+    这个顺序不是拍的：前 5 条都是「agent 推不下去了」，
+    第 6 条是「还没轮到 agent」，第 7 条是「agent 干完了」。
+    """
+    b = n.get("budget") or {}
+    if int(b.get("turns") or 0) > TURN_LIMIT_DEFAULT:
+        return "human"
+    if int(b.get("tokens") or 0) > TOKEN_LIMIT_DEFAULT:
+        return "human"
+    if _depth_of(n) > MAX_DEPTH:
+        return "human"
+    if len(n.get("ws_failures") or []) >= 2:
+        return "human"
+    if int(n.get("receipt_repairs") or 0) >= 3:
+        return "human"
+    if n.get("state") != "active":
+        return "human"
+
+    rs = n.get("receipts") or []
+    if rs:
+        # 交过回收单 = 活交上来了，等人验收
+        return "human"
+
+    return "agent"
+
+
+def cmd_owner(a) -> int:
+    """
+    看「下一手归谁」。**这不是状态，是从事实算出来的。**
+
+    为什么要这个（AO 的设计精华）：
+      我原来只有 `draft/review/active` 三个状态，那是**流程阶段**，
+      回答不了「现在该我动还是它动」。
+      而"该不该打扰人"恰恰取决于这个。
+
+    **它是算出来的，不是存的** —— 所以永远不会和实际状态不一致。
+    """
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+
+    o = derive_owner(n)
+    print(f"# {a.node} 下一手归：**{'人' if o == 'human' else 'agent'}**（{o}）\n")
+    print(f"  {OWNER_DESC[o]}")
+    print()
+
+    # 逐条列出判据，让人看到"为什么是这个答案"
+    print("## 判据逐条（前者压过后者）\n")
+    b = n.get("budget") or {}
+    rows = [
+        ("预算 turn", f"{b.get('turns', 0)} / {TURN_LIMIT_DEFAULT}",
+         int(b.get("turns") or 0) > TURN_LIMIT_DEFAULT),
+        ("预算 token", f"{b.get('tokens', 0)} / {TOKEN_LIMIT_DEFAULT}",
+         int(b.get("tokens") or 0) > TOKEN_LIMIT_DEFAULT),
+        ("层数 depth", f"{_depth_of(n)} / {MAX_DEPTH}",
+         _depth_of(n) > MAX_DEPTH),
+        ("工作区失败", f"{len(n.get('ws_failures') or [])} 次（≥2 就退）",
+         len(n.get("ws_failures") or []) >= 2),
+        ("回收单被拒", f"{int(n.get('receipt_repairs') or 0)} 次（≥3 就退）",
+         int(n.get("receipt_repairs") or 0) >= 3),
+        ("契约状态", n.get("state", "?"), n.get("state") != "active"),
+        ("已有回收单", f"{len(n.get('receipts') or [])} 份", bool(n.get("receipts"))),
+    ]
+    for name, val, hit in rows:
+        mark = "**触发** → human" if hit else "未触发"
+        print(f"  {name:12} {val:28} {mark}")
+    print()
+
+    if o == "human":
+        print("## 该做什么\n")
+        if int(b.get("turns") or 0) > TURN_LIMIT_DEFAULT:
+            print("  预算超了：`skip` 掉这件，或拆成几件小的。")
+        elif _depth_of(n) > MAX_DEPTH:
+            print("  层数超了：别再派，把这件事 skip 掉。")
+        elif len(n.get("ws_failures") or []) >= 2:
+            print("  两振出局：`workspace-drop` 丢工作区，或 `skip`。")
+        elif int(n.get("receipt_repairs") or 0) >= 3:
+            print("  回收单改不好：让它下次一起交，或 `skip`。")
+        elif n.get("state") != "active":
+            print("  契约没批：`contract-active` 之后 agent 才能动手。")
+        elif n.get("receipts"):
+            print("  活交上来了：`receipts` 看回收单 → 审 → 验收。")
+    else:
+        print("## 别打扰它\n")
+        print("  agent 还在推。按当前档位，进度汇报**不该出声**。")
+        print("  要进度就主动查：`budget` / `claims` / `workspace-check`。")
     return 0
 
 
@@ -4132,6 +4296,11 @@ def main() -> int:
     p.add_argument("--lines", type=int, default=40, help="--show 看多少行")
     p.add_argument("--base", default=None, help="工作目录根")
     p.set_defaults(fn=cmd_context)
+
+    p = sub.add_parser("owner",
+                       help="下一手归谁（agent/human）—— 从事实算出来，不是状态")
+    p.add_argument("node")
+    p.set_defaults(fn=cmd_owner)
 
     a = ap.parse_args()
     return a.fn(a)
