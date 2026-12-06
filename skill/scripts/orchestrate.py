@@ -253,7 +253,7 @@ def cmd_claim(a) -> int:
 
     # 「查无」的处理：`grep` 无匹配时退出码 1、输出为空，这是正常结果，不是失败。
     # 2026-12-06 实测：`grep -c` 无匹配输出为空（不是 0），导致 --expect 永远不命中。
-    # 所以提供 --expect-none：断言「输出里不该出现某内容」（用来说「第三页没有 btnStart」）。
+    # 所以提供 --expect-none：断言「输出里不该出现某内容」（用来说「第三页没有 btn_db」）。
     if a.expect_none:
         if a.expect_none in out:
             print(f"[拒绝] 断言「不该出现 {a.expect_none!r}」，但输出里出现了。")
@@ -1202,10 +1202,21 @@ def cmd_contract_review(a) -> int:
             probs.append(f"P0 这条应该是🔴严格但写在🟡参考：{t[:40]}")
 
     print(f"# 契约评审 · {a.node}  v{n.get('version',1)}　当前 {n.get('state')}\n")
-    if probs:
-        print(f"发现 {len(probs)} 个问题：\n")
-        for p in probs:
+
+    # 分级：P0/P1 拦路，P2 只是提示。
+    # 踩过的坑：第一版 if probs 不分级别 —— 一条 P2（"没写 assumptions"）
+    # 就把整个契约退回了，导致本来能过的契约永远过不了。
+    blocking = [p for p in probs if p.startswith(("P0", "P1"))]
+    hints = [p for p in probs if p.startswith("P2")]
+
+    if blocking:
+        print(f"拦路问题 {len(blocking)} 个：\n")
+        for p in blocking:
             print(f"- {p}")
+        if hints:
+            print(f"\n另有 {len(hints)} 条非拦路提示：")
+            for p in hints:
+                print(f"· {p}")
         print(f"\n退回：contract-draft {a.node} ... --force")
         return 4
 
@@ -1515,6 +1526,93 @@ def cmd_contract_import(a) -> int:
     print(f"    已生成 {root / '00-需求' / 'BRIEF.md'}（**待补用户原话**）")
     print("\n下一步：填完 BRIEF 的「用户原话」→ 用户 contract-active 批准")
     return 0 if (paths and done) else 4
+
+
+def cmd_contract_extend(a) -> int:
+    """
+    同一轮内**增补**契约路径（不改状态，不重新批准）。
+
+    为什么需要这条：
+      执行方动手后常发现契约漏了文件 —— 例如改 .cpp 删了槽，必然要动 .h 声明；
+      或删控件必然要动构造函数里的 addButton 注册。
+      此时如果要求「改契约 → 重新走 draft→review→active」，整轮会卡死。
+
+    为什么只允许「增」不允许「删」：
+      · 增路径 = 承认自己漏了，风险可控，且**只是把原本就该做的范围补上**
+      · 删路径 = 缩小自己的授权范围，听起来无害，但它会让「越界检查」失效
+        （先删掉某路径的授权，再把改动说成"当时没授权所以不算越界"）
+      · 删路径 / 删文件 / 删控件 → 必须重新走用户批准
+
+    每次增补都留痕，且**有次数上限**（默认 3 次）。用完必须回报。
+    """
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+    if n.get("state") != "active":
+        return die(4, f"[拒绝] 只有 active 契约才能增补（当前 {n.get('state')}）",
+                   "       未生效的契约请直接 contract-draft 重写。")
+
+    limit = int(a.limit or 3)
+    log = n.setdefault("extend_log", [])
+    if len(log) >= limit:
+        return die(5,
+                   f"[拒绝] 本轮已增补 {len(log)} 次，达到上限 {limit}。",
+                   "       这说明契约起草时漏得太多 —— 本轮应该停下，",
+                   "       把漏项一次性列清楚，回报用户重新批准，而不是继续挤牙膏。")
+
+    add = _list_arg(a.add, ",")
+    if not add:
+        return die(2, "[拒绝] --add 为空")
+
+    cur = list(n.get("allowed_paths") or [])
+
+    # 只允许增，不允许已经在的
+    really_new = [p for p in add if p not in cur]
+    if not really_new:
+        print("这些路径已经在契约里了，无需增补：")
+        for p in add:
+            print(f"  = {p}")
+        return 0
+
+    # 闸门：不许用这种方式绕过「删除需人批」
+    DESTRUCTIVE = re.compile(r"^\s*[-+]|删除|删掉|remove|delete", re.I)
+    for p in really_new:
+        if DESTRUCTIVE.search(p):
+            return die(6, f"[拒绝] 增补项看起来包含删除动作：{p!r}",
+                       "       删除类改动必须重新走用户批准，不能靠增补绕过。")
+
+    n["allowed_paths"] = cur + really_new
+    log.append({
+        "at": now(), "added": really_new, "why": a.why or "",
+        "by": a.by or "executor", "seq": len(log) + 1,
+    })
+    jsave(STATE, d)
+
+    # 刷新 01-契约/CONTRACT.md（人看的镜像；机器判的仍以 state.json 为准）
+    try:
+        r = _workdir(a.node, Path(a.base) if getattr(a, "base", None) else None)
+        cf = r / "01-契约" / "CONTRACT.md"
+        if cf.parent.is_dir():
+            cf.write_text(_tpl_contract(a.node, n), encoding="utf-8", newline="\n")
+    except OSError:
+        pass
+
+    print(f"OK  契约增补（第 {len(log)}/{limit} 次）")
+    print(f"    新增 {len(really_new)} 条路径：")
+    for p in really_new:
+        print(f"      + {p}")
+    if a.why:
+        print(f"    理由：{a.why}")
+    print(f"    路径总数 {len(cur)} → {len(n['allowed_paths'])}")
+    print()
+    print("注意：这只**扩大**了可写范围，状态仍是 active，无需重新批准。")
+    print("      但如果新增项里含源码文件，编译验证是必做的。")
+    if len(log) >= limit:
+        print(f"\n⚠ 已用满 {limit} 次上限。再有漏项请停下回报用户。")
+    elif len(log) == limit - 1:
+        print(f"\n⚠ 只剩 1 次增补机会。")
+    return 0
 
 
 def cmd_contract_show(a) -> int:
@@ -1832,6 +1930,16 @@ def main() -> int:
     p.add_argument("node")
     p.set_defaults(fn=cmd_contract_show)
 
+    p = sub.add_parser("contract-extend",
+                       help="同一轮内增补路径（只增不删，有次数上限）")
+    p.add_argument("node")
+    p.add_argument("--add", required=True, help="要增补的路径，逗号分隔")
+    p.add_argument("--why", default=None, help="为什么要增补（如实写，会留痕）")
+    p.add_argument("--by", default="executor")
+    p.add_argument("--limit", type=int, default=3, help="次数上限，默认 3")
+    p.add_argument("--base", default=None, help="工作目录根（仅用于刷新 CONTRACT.md）")
+    p.set_defaults(fn=cmd_contract_extend)
+
     p = sub.add_parser("contract-import",
                        help="从已有契约文件导入（不重新起草）")
     p.add_argument("node")
@@ -1906,7 +2014,7 @@ def main() -> int:
     p.add_argument("--expect", default=None, help="命令输出里必须出现的片段")
     p.add_argument("--expect-none", dest="expect_none", default=None,
                    help="断言输出里**不该出现**某内容（用于「查无」类结论，如"
-                        "「第三页没有 btnStart」）")
+                        "「第三页没有 btn_db」）")
     p.add_argument("--cwd", default=None, help="命令在哪个目录跑")
     p.add_argument("--as-speculation", dest="as_speculation", action="store_true",
                    help="明确标成推测（含'可能/大概'等词时必需）")
