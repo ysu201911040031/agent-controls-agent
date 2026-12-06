@@ -2096,6 +2096,507 @@ def cmd_budget(a) -> int:
     return 0
 
 
+# ────────────────────────────────────────────── P2 · 回收 schema
+#
+# 2026-12-06 查主流方案：handoff 必须有**六字段**，其中 output schema 是最缺的一环。
+#   input schema / output schema / allowed tools
+#   failure states / stop rules / escalation path
+#
+# 我原来回收时执行方给我一段散文，只能人工读。
+# 现在要求它按固定字段交，缺字段直接拒收。
+
+RECEIPT_SCHEMA = {
+    "status": (str, ("done", "partial", "blocked", "failed"),
+               "done=全做完 / partial=做了一部分 / blocked=被外部条件卡住 / failed=做了但没成"),
+    "changed": (list, None, "实际改了哪些文件（相对路径），没改就给空数组"),
+    "evidence": (list, None, "每条证据一行：命令 + 关键输出片段。**没有命令的证据不算证据**"),
+    "not_done": (list, None, "说好要做但这轮没做的，每条写清为什么"),
+    "next": (str, None, "下一个执行方该做什么（或 'none'）"),
+    "budget": (dict, None, "turns / tokens 实际消耗，如 {\"turns\": 12, \"tokens\": 34000}"),
+}
+
+
+def cmd_receipt(a) -> int:
+    """
+    收执行方的**结构化回收单**，缺字段/字段不合法直接拒。
+
+    为什么必须有（2026-12-06）：
+      原来回收是自由文本，我只能人工读。**读不完就会漏，漏了就等于没审。**
+
+    六字段（对齐主流 handoff 规范）：
+      status / changed / evidence / not_done / next / budget
+
+    其中 evidence 的判据最硬：**每条都要带命令**。
+    没有命令的证据不算证据 —— 这是"可复现"的最低要求。
+    """
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+
+    # 从文件读，或从 --json 读
+    raw = None
+    if a.file:
+        p = Path(a.file)
+        if not p.exists():
+            return die(2, f"[拒绝] 回收单文件不存在：{p}")
+        raw = p.read_text(encoding="utf-8", errors="replace")
+    elif a.json:
+        raw = a.json
+    else:
+        return die(2, "[拒绝] 给 --file <路径> 或 --json '<内容>'")
+
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError as e:
+        return die(4, f"[拒绝] 不是合法 JSON：{e}",
+                   f"       出错位置 行{e.lineno} 列{e.colno}",
+                   "       模板：orchestrate.py receipt-schema")
+
+    if not isinstance(obj, dict):
+        return die(4, "[拒绝] 顶层必须是对象（{...}）")
+
+    # ── 逐字段校验
+    probs = []
+    for key, (typ, choices, desc) in RECEIPT_SCHEMA.items():
+        if key not in obj:
+            probs.append(f"缺字段 `{key}` —— {desc}")
+            continue
+        val = obj[key]
+        if not isinstance(val, typ):
+            probs.append(f"`{key}` 类型错：要 {typ.__name__}，给的是 {type(val).__name__}")
+            continue
+        if choices and val not in choices:
+            probs.append(f"`{key}` 值非法：{val!r}，只能是 {choices}")
+
+    # status=done 但 not_done 非空 → 自相矛盾
+    if obj.get("status") == "done" and obj.get("not_done"):
+        probs.append("`status` 说 done，但 `not_done` 非空 —— 自相矛盾，"
+                     "要么改 status=partial，要么把 not_done 清空")
+
+    # evidence 每条必须含命令
+    ev = obj.get("evidence")
+    if isinstance(ev, list):
+        weak = [i for i, e in enumerate(ev, 1)
+                if isinstance(e, str) and len(e) < 12]
+        if weak:
+            probs.append(f"`evidence` 第 {weak} 条太短，至少要像"
+                         "「git grep -n X -- '*.cpp' → 3 行」")
+        no_cmd = []
+        for i, e in enumerate(ev, 1):
+            s = e if isinstance(e, str) else json.dumps(e, ensure_ascii=False)
+            # 含命令的粗略判据：有空格分隔的动词，或含常见命令名
+            if not re.search(r"\b(git|grep|rg|cat|ls|python|pytest|make|cmake|"
+                             r"npm|pnpm|bash|sh|powershell|Get-|Test-Path)\b", s):
+                no_cmd.append(i)
+        if no_cmd:
+            probs.append(f"`evidence` 第 {no_cmd} 条**没有命令** —— "
+                         "「我检查过了」不是证据，要给能重跑的命令")
+
+    if probs:
+        print(f"# 回收单校验 · {a.node}\n")
+        print(f"✗ {len(probs)} 个问题：\n")
+        for p in probs:
+            print(f"- {p}")
+        print(f"\n看模板：orchestrate.py receipt-schema")
+        return die(5, "")
+
+    receipts = n.setdefault("receipts", [])
+    entry = dict(obj)
+    entry["_at"] = now()
+    entry["_round"] = len(receipts) + 1
+    receipts.append(entry)
+
+    # 顺手把 budget 记进预算（P0-2 联动）
+    b = obj.get("budget") or {}
+    if isinstance(b, dict) and (b.get("turns") or b.get("tokens")):
+        bg = n.setdefault("budget", {"turns": 0, "tokens": 0, "history": []})
+        bg["turns"] += int(b.get("turns") or 0)
+        bg["tokens"] += int(b.get("tokens") or 0)
+        bg["history"].append({"at": now(), "turns": b.get("turns"),
+                              "tokens": b.get("tokens"), "note": "receipt"})
+
+    # not_done 自动转成跳过留档（P1 联动）
+    if obj.get("not_done"):
+        skips = n.setdefault("skipped", [])
+        for item in obj["not_done"]:
+            s = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
+            if not any(x.get("item") == s for x in skips):
+                skips.append({"at": now(), "item": s[:120],
+                              "reason": "blocked", "reason_text": "回收单里 not_done",
+                              "why": s[:200], "tried": "", "next": "next-round",
+                              "status": "open"})
+
+    jsave(STATE, d)
+
+    print(f"OK  收到回收单（第 {entry['_round']} 轮）")
+    print(f"    status  {obj['status']}")
+    print(f"    改动    {len(obj['changed'])} 个文件")
+    print(f"    证据    {len(obj['evidence'])} 条（每条都带命令 ✓）")
+    if obj.get("not_done"):
+        print(f"    没做    {len(obj['not_done'])} 项 → 已自动转成跳过留档")
+    if b.get("turns") or b.get("tokens"):
+        print(f"    预算    +{b.get('turns', 0)} turns / +{b.get('tokens', 0)} tokens")
+    return 0
+
+
+def cmd_receipt_schema(a) -> int:
+    """打印回收单模板。执行方照这个交。"""
+    tpl = {
+        "status": "partial",
+        "changed": ["src/Foo.cpp", "src/Foo.h"],
+        "evidence": [
+            "git grep -n someHandler -- '*.cpp' → 3 行，命中 src/Foo.cpp:123",
+            "bash scripts/build.sh > build.log 2>&1; grep -c 'error:' build.log → 0",
+            "ls -l Bin/Debug/*.exe → 21:44:07（晚于源码 21:41）",
+        ],
+        "not_done": ["src/Bar.ui 的按钮没删：拿不出别处等价入口的 文件:行号"],
+        "next": "补 Bar.ui 的等价入口证据，或跳过这件",
+        "budget": {"turns": 12, "tokens": 34000},
+    }
+    print("# 回收单模板（JSON）\n")
+    print(json.dumps(tpl, ensure_ascii=False, indent=2))
+    print("\n# 字段说明\n")
+    for k, (typ, choices, desc) in RECEIPT_SCHEMA.items():
+        c = f"　可选值 {choices}" if choices else ""
+        print(f"  {k:10} {typ.__name__:5} {desc}{c}")
+    print("\n# 最容易被拒的两处\n")
+    print("  · evidence 里写「我检查过了」「代码看起来没问题」→ **拒收**")
+    print("    要给能重跑的命令 + 关键输出片段")
+    print("  · status=done 但 not_done 非空 → **拒收**（自相矛盾）")
+    return 0
+
+
+def cmd_receipts(a) -> int:
+    """看某节点收到的所有回收单。"""
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+    rs = n.get("receipts") or []
+    if not rs:
+        print(f"（{a.node} 还没收到回收单）")
+        return 0
+    print(f"# {a.node} 的回收单（{len(rs)} 轮）\n")
+    for r in rs:
+        print(f"## 第 {r.get('_round')} 轮　{r.get('_at')}")
+        print(f"  status  {r.get('status')}")
+        print(f"  改动    {len(r.get('changed') or [])} 个")
+        print(f"  证据    {len(r.get('evidence') or [])} 条")
+        nd = r.get("not_done") or []
+        if nd:
+            print(f"  没做    {len(nd)} 项")
+            for x in nd[:3]:
+                print(f"          - {str(x)[:70]}")
+        print(f"  next    {str(r.get('next'))[:70]}")
+        print()
+    return 0
+
+
+# ────────────────────────────────────────────── P3 · checkpoint + 状态分层
+#
+# 两个问题（都是主力方案点出来的）：
+#   ① 「Agent 是有状态的，早期小错会污染全程」→ 需要**可恢复检查点**
+#      2026-12-06 我删了 state.json，靠会话日志重放才救回 —— 没有检查点。
+#   ② 「Worker 只能追加证据，不能覆盖正式状态」→ 需要**状态所有权分层**
+#      我让 contract-extend 直接改了正式契约，中间没有提案层。
+
+def _nsnapshot(n: dict) -> dict:
+    """把一个节点的当前状态拍成快照。去掉快照本身，防止递归膨胀。"""
+    snap = {k: json.loads(json.dumps(v, ensure_ascii=False, default=str))
+            for k, v in n.items() if k not in ("checkpoints",)}
+    return snap
+
+
+def cmd_checkpoint(a) -> int:
+    """
+    给节点拍一个**可回滚的检查点**。
+
+    什么时候拍：
+      · 契约批准后（开工基线）
+      · 每完成一件（做完 btn_jzSelf / btnStop …）
+      · 大改动前（worktree merge 前）
+
+    检查点存在 state.json 的 `checkpoints` 里（不另开文件，
+    因为另开文件就又多了个会被误删的东西）。
+
+    保留策略：默认保留最近 10 个，多的自动丢最旧的（**但基线那个永远保留**）。
+    """
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+
+    cps = n.setdefault("checkpoints", [])
+    snap = _nsnapshot(n)
+
+    entry = {
+        "at": now(), "label": a.label or f"cp{len(cps) + 1}",
+        "state": n.get("state"), "note": a.note or "",
+        "baseline": len(cps) == 0,          # 第一个就是基线
+        "snapshot": snap,
+    }
+
+    # 指纹：内容变了才值得存
+    fp_raw = json.dumps(snap, ensure_ascii=False, sort_keys=True, default=str)
+    fp = str(abs(hash(fp_raw)) % (10 ** 12))
+    entry["fingerprint"] = fp
+    if cps and cps[-1].get("fingerprint") == fp:
+        print(f"（和上一个检查点内容相同，未重复存）")
+        return 0
+
+    cps.append(entry)
+
+    # 保留策略
+    KEEP = int(a.keep or 10)
+    baselines = [c for c in cps if c.get("baseline")]
+    others = [c for c in cps if not c.get("baseline")]
+    if len(others) > KEEP:
+        others = others[-KEEP:]
+        n["checkpoints"] = baselines + others
+
+    jsave(STATE, d)
+
+    print(f"OK  检查点 [{entry['label']}] 已存")
+    print(f"    状态 {entry['state']}｜台账 {len(snap.get('claims') or [])} 条"
+          f"｜路径 {len(snap.get('allowed_paths') or [])} 条")
+    if entry["baseline"]:
+        print(f"    ★ 这是**基线检查点**，永远不会被裁掉")
+    print(f"    共 {len(n['checkpoints'])} 个检查点（保留最近 {KEEP} + 基线）")
+    if a.note:
+        print(f"    备注：{a.note}")
+    return 0
+
+
+def cmd_checkpoints(a) -> int:
+    """列出所有检查点。"""
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+    cps = n.get("checkpoints") or []
+    if not cps:
+        print(f"（{a.node} 还没有检查点）")
+        return 0
+    print(f"# {a.node} 的检查点（{len(cps)} 个）\n")
+    for i, c in enumerate(cps, 1):
+        mark = "★" if c.get("baseline") else " "
+        s = c.get("snapshot") or {}
+        print(f"{mark}{i:2}. [{c['label']}] {c['at']}　状态 {c.get('state')}")
+        print(f"      台账 {len(s.get('claims') or [])} 条"
+              f"｜路径 {len(s.get('allowed_paths') or [])} 条"
+              f"｜跳过 {len(s.get('skipped') or [])} 项"
+              f"｜回收单 {len(s.get('receipts') or [])} 轮")
+        if c.get("note"):
+            print(f"      {c['note'][:76]}")
+    print(f"\n回滚：orchestrate.py rollback <节点> --to <label>")
+    return 0
+
+
+def cmd_rollback(a) -> int:
+    """
+    回滚到某个检查点。**只回滚节点状态，不碰磁盘上的文件。**
+
+    为什么不碰文件：文件改动应该用 `git checkout` / `workspace-drop` 回退。
+    这里只负责"台账/契约/跳过清单/预算"这些**元数据**回到某个时刻。
+    """
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+    cps = n.get("checkpoints") or []
+    if not cps:
+        return die(4, f"[拒绝] {a.node} 没有检查点，无处可回滚")
+
+    target = None
+    for c in cps:
+        if c.get("label") == a.to:
+            target = c
+            break
+    if target is None:
+        return die(5, f"[拒绝] 没有标签为 {a.to!r} 的检查点",
+                   "       现有：" + ", ".join(c.get("label", "?") for c in cps))
+
+    if not a.force:
+        print(f"将要回滚 [{a.node}] 到检查点 [{a.to}]（{target['at']}）")
+        print(f"  当前状态 {n.get('state')} → 回滚后 {target.get('state')}")
+        print(f"  台账 {len(n.get('claims') or [])} → "
+              f"{len((target.get('snapshot') or {}).get('claims') or [])}")
+        print()
+        print("这**只回滚元数据**（契约/台账/跳过/预算），不动磁盘文件。")
+        print("磁盘文件要用 git checkout / workspace-drop 回退。")
+        print()
+        print("确认加 --force。")
+        return 5
+
+    # 回滚：保留 checkpoints 本身，其余换成快照
+    keep_cps = cps
+    snap = target.get("snapshot") or {}
+    n.clear()
+    n.update(json.loads(json.dumps(snap, ensure_ascii=False, default=str)))
+    n["checkpoints"] = keep_cps
+    n.setdefault("rollback_log", []).append(
+        {"at": now(), "to": a.to, "why": a.why or ""})
+    jsave(STATE, d)
+
+    print(f"OK  已回滚到 [{a.to}]")
+    print(f"    状态 {n.get('state')}")
+    print(f"    台账 {len(n.get('claims') or [])} 条"
+          f"｜路径 {len(n.get('allowed_paths') or [])} 条")
+    print(f"\n注意：磁盘文件没动。要回退文件改动，用：")
+    print(f"  git -C <repo> checkout -- <文件>")
+    print(f"  或 workspace-drop {a.node} --force")
+    return 0
+
+
+def cmd_layers(a) -> int:
+    """
+    看某节点的**三层状态**：正式 / 证据 / 提案。
+
+    为什么要分层（主流方案原话）：
+      「Worker 可以追加证据、建立自己的提案，但不直接覆盖正式数据。」
+      「正式 → 单一 Committer 写入」
+
+    我原来的问题：`contract-extend` 让执行方直接改了正式契约，中间没有提案层。
+
+    现在：
+      正式（formal）  —— 只有管理 agent 写，改动必须留 review_log
+      证据（evidence）—— 执行方**只能追加**，不能改也不能删
+      提案（proposal）—— 执行方能建，但要管理 agent 采纳才进正式
+    """
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+
+    print(f"# {a.node} 三层状态\n")
+
+    print(f"## 正式（formal）—— 只有管理 agent 能写")
+    print(f"  state           {n.get('state')}")
+    print(f"  allowed_paths   {len(n.get('allowed_paths') or [])} 条")
+    print(f"  done_when       {len(n.get('done_when') or [])} 条")
+    print(f"  confirmed_by    {n.get('confirmed_by')}（自批 {n.get('self_approved')}）")
+    rl = n.get("review_log") or []
+    print(f"  review_log      {len(rl)} 条（每次正式改动都在这）")
+
+    print(f"\n## 证据（evidence）—— 执行方只能追加")
+    print(f"  claims          {len(n.get('claims') or [])} 条")
+    print(f"  receipts        {len(n.get('receipts') or [])} 轮回收单")
+    print(f"  extend_log      {len(n.get('extend_log') or [])} 次增补")
+    print(f"  ws_failures     {len(n.get('ws_failures') or [])} 次工作区失败")
+
+    print(f"\n## 提案（proposal）—— 执行方建，要采纳才进正式")
+    props = n.get("proposals") or []
+    print(f"  待采纳          {len([x for x in props if x.get('status') == 'open'])} 条")
+    print(f"  已采纳          {len([x for x in props if x.get('status') == 'accepted'])} 条")
+    print(f"\n（提案：orchestrate.py propose <节点> --kind extend --add <路径> --why ...）")
+    return 0
+
+
+def cmd_propose(a) -> int:
+    """
+    执行方提**提案**，不直接改正式状态。
+
+    这是 P3 状态分层的核心：`contract-extend` 让执行方直接改了 allowed_paths，
+    等于它自己扩权。现在改成：
+      执行方 → propose（建提案）
+      管理方 → adopt（采纳，才真正进 allowed_paths）
+
+    但**同一轮内**为了不卡死，`propose --auto-adopt` 可以当场采纳，
+    条件是：
+        · 只是增路径（不删不改）
+        · 写清 --why
+        · 不涉及删除/不可逆
+      这等价于原来的 contract-extend，但**留了提案层的记录**。
+    """
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+
+    if a.kind != "extend":
+        return die(2, f"[拒绝] 目前只支持 --kind extend（当前 {a.kind}）")
+
+    add = _list_arg(a.add, ",")
+    if not add:
+        return die(2, "[拒绝] --add 为空")
+
+    cur = list(n.get("allowed_paths") or [])
+    new = [p for p in add if p not in cur]
+    if not new:
+        print("这些路径已经在契约里，无需提案。")
+        return 0
+
+    props = n.setdefault("proposals", [])
+    pid = f"P{len(props) + 1}"
+    entry = {"id": pid, "at": now(), "kind": "extend", "add": new,
+             "why": a.why or "", "by": a.by or "executor",
+             "status": "open"}
+    props.append(entry)
+
+    if a.auto_adopt:
+        if not a.why:
+            return die(9, "[拒绝] --auto-adopt 必须写 --why",
+                       "       自动采纳也要留理由，否则等于无声扩权。")
+        BAD = re.compile(r"删除|删掉|remove|delete|^\s*-", re.I)
+        bad = [p for p in new if BAD.search(p)]
+        if bad:
+            return die(8, "[拒绝] 提案里含删除类动作，不能自动采纳",
+                       f"       命中：{bad[:3]}",
+                       "       必须人工采纳：orchestrate.py adopt <节点> --id " + pid)
+        n["allowed_paths"] = cur + new
+        entry["status"] = "accepted"
+        entry["accepted_at"] = now()
+        entry["accepted_by"] = "auto"
+        n.setdefault("review_log", []).append(
+            {"at": now(), "action": "extend-via-proposal", "by": "auto",
+             "proposal": pid, "added": new, "why": a.why})
+        jsave(STATE, d)
+        print(f"OK  提案 [{pid}] 已自动采纳")
+        print(f"    新增 {len(new)} 条路径 → 路径总数 {len(cur)} → {len(n['allowed_paths'])}")
+        print(f"    理由：{a.why}")
+        print(f"    （提案层留了记录，review_log 也记了）")
+        return 0
+
+    jsave(STATE, d)
+    print(f"OK  提案 [{pid}] 已建（待采纳）")
+    for p in new:
+        print(f"    + {p}")
+    if a.why:
+        print(f"    理由：{a.why}")
+    print(f"\n采纳：orchestrate.py adopt {a.node} --id {pid}")
+    return 0
+
+
+def cmd_adopt(a) -> int:
+    """采纳一个提案，才真正进正式状态。"""
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+    props = n.get("proposals") or []
+    p = next((x for x in props if x.get("id") == a.id), None)
+    if not p:
+        return die(4, f"[拒绝] 没有提案 {a.id!r}")
+    if p.get("status") != "open":
+        return die(4, f"[拒绝] 提案 {a.id} 已是 {p.get('status')}")
+
+    cur = list(n.get("allowed_paths") or [])
+    add = [x for x in (p.get("add") or []) if x not in cur]
+    n["allowed_paths"] = cur + add
+    p["status"] = "accepted"
+    p["accepted_at"] = now()
+    p["accepted_by"] = a.by or "manager"
+    n.setdefault("review_log", []).append(
+        {"at": now(), "action": "adopt", "by": p["accepted_by"],
+         "proposal": a.id, "added": add})
+    jsave(STATE, d)
+
+    print(f"OK  提案 [{a.id}] 已采纳")
+    print(f"    新增 {len(add)} 条路径 → 路径总数 {len(n['allowed_paths'])}")
+    return 0
+
+
 def cmd_contract_show(a) -> int:
     d = jload(STATE, {"nodes": {}})
     n = d.get("nodes", {}).get(a.node)
@@ -2569,6 +3070,59 @@ def main() -> int:
     p.add_argument("--token-limit", dest="token_limit", type=int, default=50000)
     p.add_argument("--note", default=None)
     p.set_defaults(fn=cmd_budget)
+
+    # ── P2：回收 schema
+    p = sub.add_parser("receipt", help="收结构化回收单（缺字段直接拒）")
+    p.add_argument("node")
+    p.add_argument("--file", default=None, help="回收单 JSON 文件")
+    p.add_argument("--json", default=None, help="直接给 JSON 内容")
+    p.set_defaults(fn=cmd_receipt)
+
+    sub.add_parser("receipt-schema",
+                   help="打印回收单模板").set_defaults(fn=cmd_receipt_schema)
+
+    p = sub.add_parser("receipts", help="看收到的回收单")
+    p.add_argument("node")
+    p.set_defaults(fn=cmd_receipts)
+
+    # ── P3：checkpoint + 状态分层
+    p = sub.add_parser("checkpoint", help="拍一个可回滚的检查点")
+    p.add_argument("node")
+    p.add_argument("--label", default=None, help="标签，默认 cp<n>")
+    p.add_argument("--note", default=None)
+    p.add_argument("--keep", type=int, default=10, help="保留最近几个，默认 10")
+    p.set_defaults(fn=cmd_checkpoint)
+
+    p = sub.add_parser("checkpoints", help="列检查点")
+    p.add_argument("node")
+    p.set_defaults(fn=cmd_checkpoints)
+
+    p = sub.add_parser("rollback", help="回滚到某检查点（只回滚元数据）")
+    p.add_argument("node")
+    p.add_argument("--to", required=True, help="检查点标签")
+    p.add_argument("--why", default=None)
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_rollback)
+
+    p = sub.add_parser("layers", help="看三层状态：正式/证据/提案")
+    p.add_argument("node")
+    p.set_defaults(fn=cmd_layers)
+
+    p = sub.add_parser("propose", help="执行方提提案（不直接改正式状态）")
+    p.add_argument("node")
+    p.add_argument("--kind", default="extend")
+    p.add_argument("--add", required=True)
+    p.add_argument("--why", default=None)
+    p.add_argument("--by", default="executor")
+    p.add_argument("--auto-adopt", dest="auto_adopt", action="store_true",
+                   help="同一轮内当场采纳（只允许增路径、不含删除）")
+    p.set_defaults(fn=cmd_propose)
+
+    p = sub.add_parser("adopt", help="采纳提案，才真正进正式状态")
+    p.add_argument("node")
+    p.add_argument("--id", required=True)
+    p.add_argument("--by", default="manager")
+    p.set_defaults(fn=cmd_adopt)
 
     a = ap.parse_args()
     return a.fn(a)

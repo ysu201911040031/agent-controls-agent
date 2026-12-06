@@ -180,7 +180,74 @@ python scripts/orchestrate.py budget <节点> --add-turns 3 --add-tokens 12000
 
 业界一句话：**「多智能体系统的失控不是质量事故，是账单事故。」**
 
-### 7 条款分三档，不是一律"不许"
+### 7 回收必须交**结构化回收单**，不收散文
+
+```bash
+python scripts/orchestrate.py receipt <节点> --file receipt.json
+python scripts/orchestrate.py receipt-schema      # 看模板
+```
+
+**六字段**（对齐主流 handoff 规范）：
+
+| 字段 | 要什么 |
+|---|---|
+| `status` | `done` / `partial` / `blocked` / `failed` |
+| `changed` | 实际改了哪些文件 |
+| `evidence` | **每条必须带命令** |
+| `not_done` | 说好要做但没做的，写清为什么 |
+| `next` | 下一个执行方该做什么 |
+| `budget` | turns / tokens 实际消耗 |
+
+**两处最容易被拒：**
+
+| 写法 | 结果 |
+|---|---|
+| `evidence` 写「我检查过了」「代码看起来没问题」 | **拒收**（exit=5） |
+| `status=done` 但 `not_done` 非空 | **拒收**（自相矛盾） |
+
+**为什么**：「我检查过了」不是证据。要给能重跑的命令 + 关键输出片段。
+
+**联动**：`not_done` 自动转成跳过留档；`budget` 自动记进预算。
+
+### 8 检查点：可回滚，且基线的永远不会被裁掉
+
+```bash
+python scripts/orchestrate.py checkpoint <节点> --label base --note "契约批准后"
+python scripts/orchestrate.py checkpoints <节点>
+python scripts/orchestrate.py rollback <节点> --to base --force
+```
+
+**什么时候拍**：契约批准后（基线）/ 每完成一件 / merge 前。
+
+**保留策略**：最近 10 个 + **基线永远保留**。
+
+**`rollback` 只回滚元数据**（契约/台账/跳过/预算），**不动磁盘文件**。
+文件改动要用 `git checkout` 或 `workspace-drop`。
+
+> 为什么不合并成一件事：元数据回滚和文件回滚是两种风险，
+> 混在一起会让人不敢用。
+
+### 9 状态分三层，执行方不能直接改正式
+
+| 层 | 谁能写 | 内容 |
+|---|---|---|
+| **正式** | 只有管理 agent | `state` / `allowed_paths` / `done_when` / `review_log` |
+| **证据** | 执行方**只能追加** | `claims` / `receipts` / `extend_log` |
+| **提案** | 执行方建，管理方采纳 | `proposals` |
+
+```bash
+python scripts/orchestrate.py layers <节点>        # 看三层
+python scripts/orchestrate.py propose <节点> --add "src/Foo.h" --why "..."
+python scripts/orchestrate.py adopt <节点> --id P1
+```
+
+**为什么**：原来 `contract-extend` 让执行方**直接改** `allowed_paths` = 自己扩权。
+现在它只能提案，采纳才进正式。
+
+**但为了不卡死**，`propose --auto-adopt` 可当场采纳，条件是：
+只增路径 / 写清 `--why` / **不含删除**（含删除 → exit=8 必须人工采纳）。
+
+### 10 条款分三档，不是一律"不许"
 
 | 档 | 违反后果 | 判据 |
 |---|---|---|
@@ -190,7 +257,7 @@ python scripts/orchestrate.py budget <节点> --add-turns 3 --add-tokens 12000
 
 **全都硬** → 执行方遇到例外只能偷偷违反；**全都软** → 等于没约束。
 
-### 8 违反🟡条款：三条证据 + 多方商讨 + **验收才算数**
+### 11 违反🟡条款：三条证据 + 多方商讨 + **验收才算数**
 
 三条证据（缺一条按🔴算违规）：
 1. `reasons` — 为什么必须违反（不许"我觉得更好"）
@@ -202,7 +269,7 @@ python scripts/orchestrate.py budget <节点> --add-turns 3 --add-tokens 12000
 
 **登记 ≠ 批准**：登记只是"我说了"，审核方验收才是"允许"。
 
-### 9 分数不是排行榜，是**授权阈值**
+### 12 分数不是排行榜，是**授权阈值**
 
 | 分数 | 后果 |
 |---|---|
@@ -213,7 +280,7 @@ python scripts/orchestrate.py budget <节点> --add-turns 3 --add-tokens 12000
 
 **没有后果的扣分是装饰。** 所以分数必须接进派单闸门。
 
-### 10 先拆子代理，再考虑新开会话
+### 13 先拆子代理，再考虑新开会话
 
 ```
 任务太大 → 先拆子代理（每个 5~10 步）
@@ -223,7 +290,7 @@ python scripts/orchestrate.py budget <节点> --add-turns 3 --add-tokens 12000
 
 **拆比新开便宜约 3 倍。** "装不下"可以拆，"该忘掉"才必须新开。
 
-### 11 **同一轮内允许增补路径，不允许删减**
+### 14 **同一轮内允许增补路径，不允许删减**
 
 执行方动手后常发现契约漏了文件 —— 改 `.cpp` 删了槽，必然要动 `.h` 声明。
 这时如果要求"改契约 → 重新走 draft→review→active"，**整轮会卡死**。
@@ -247,7 +314,7 @@ python scripts/orchestrate.py contract-extend <节点> \
 
 **换轮（只读 → 改代码）仍然必须用户重新批准** —— 那是风险等级跃变。
 
-### 12 **动手前先建工作目录**（六个固定子目录）
+### 15 **动手前先建工作目录**（六个固定子目录）
 
 ```bash
 python scripts/orchestrate.py work-init <节点名>
@@ -281,7 +348,7 @@ python scripts/orchestrate.py work-check <节点名>
 > **一个设计取舍**：目录里放**人看的**，`state.json` 里放**机器判的**。
 > 写入时双向生成，不让人手抄 —— 否则两处真相一定不一致。
 
-### 13 **结论要自带可复现依据**（不靠"再派一个 agent 去核实"）
+### 16 **结论要自带可复现依据**（不靠"再派一个 agent 去核实"）
 
 ```bash
 python scripts/orchestrate.py claim <节点> \
@@ -594,6 +661,19 @@ python scripts/orchestrate.py trust <agent>         # 看历史
 
 ## 变更记录
 
+- v1.9 (2026-12-06)：**补 P2/P3**（用户：做p2和p3）。
+  - **P2 · `receipt` 结构化回收单**：六字段（status/changed/evidence/
+    not_done/next/budget），缺字段或 `evidence` 没命令都拒收（exit=5）。
+    联动：`not_done` 自动转跳过留档，`budget` 自动记进预算。
+  - **P3 · `checkpoint` / `checkpoints` / `rollback`**：可回滚检查点，
+    保留最近 10 个 + **基线永远保留**。`rollback` 只回滚元数据，不动磁盘文件。
+  - **P3 · `propose` / `adopt` / `layers`**：状态分三层，
+    执行方只能提案不能直接改正式。`--auto-adopt` 只在"只增路径 + 有理由 + 不含删除"时可用。
+  - **实测 32/32**
+  - **实测中发现一个真问题**：仓库里两个文件还是被改过的状态
+    （执行方上一轮删的 −2 / −13 行**没有回退**），
+    导致代码行号从 2496 变成 2494，`claim` 的硬编码 `--expect "…:2496"` 直接失败。
+    **教训：`--expect` 不要写具体行号，写稳定的符号名。**
 - v1.8 (2026-12-06)：**按主流方案补 P0/P1**（用户：P0和P1）。
   - **增** `workspace` / `workspace-check` / `workspace-drop`：
     **独立 git worktree 隔离**。实测建 4.1 秒 / 28 MB。
