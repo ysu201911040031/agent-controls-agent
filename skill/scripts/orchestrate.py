@@ -957,6 +957,92 @@ def probe_port(port: int, host: str = "127.0.0.1",
                    f" —— 可能没起来，也可能被防火墙挂起")
 
 
+def cmd_backup(a) -> int:
+    """
+    备份 state.json / trust.json 到 .bak，并打印条数。
+    配合 work-check / clean 用：**清理前先备份，清完核对条数**。
+
+    2026-12-06 的教训：清理临时文件时删了 state.json，19 条结论台账全丢。
+    """
+    made = []
+    for f in (STATE, TRUST):
+        if not f.exists():
+            print(f"  - {f.name} 不存在，跳过")
+            continue
+        bak = f.with_suffix(f.suffix + ".bak")
+        bak.write_bytes(f.read_bytes())
+        made.append((f, bak))
+        print(f"  ✓ {f.name} → {bak.name}（{f.stat().st_size:,} B）")
+
+    d = jload(STATE, {"nodes": {}})
+    t = jload(TRUST, {"agents": {}})
+    n_claims = sum(len((v or {}).get("claims") or []) for v in d.get("nodes", {}).values())
+    n_nodes = len(d.get("nodes") or {})
+    n_agents = len(t.get("agents") or {})
+
+    print()
+    print(f"  节点 {n_nodes} 个｜结论台账 {n_claims} 条｜信任分记录 {n_agents} 个")
+    print(f"\n记下这些数字。清理后再跑一次本命令核对，少了就是删错了。")
+    if not made:
+        print("（没有可备份的文件）")
+        return 0
+    return 0
+
+
+def cmd_clean(a) -> int:
+    """
+    清理**真正的缓存**，绝不碰 state.json / trust.json。
+
+    这是为了让人有"安全的清理入口" —— 否则下次又会手写 Remove-Item 然后删错。
+    """
+    import shutil as _sh
+    removed = []
+    cache = HERE / "__pycache__"
+    if cache.is_dir():
+        _sh.rmtree(cache, ignore_errors=True)
+        removed.append(str(cache.name))
+
+    PROTECTED = {"state.json", "trust.json", "orchestrate.py"}
+    if a.junk:
+        for name in _split_junk(a.junk):
+            p = Path(name)
+            if p.name in PROTECTED:
+                print(f"  ✗ 拒绝删除 {p.name} —— 那是数据文件，不是缓存")
+                print(f"     真要清空台账，用：orchestrate.py reset --yes-i-know")
+                return 6
+            if p.exists():
+                if p.is_dir():
+                    _sh.rmtree(p, ignore_errors=True)
+                else:
+                    p.unlink()
+                removed.append(str(p))
+
+    print(f"已清理 {len(removed)} 项" + (f"：{', '.join(removed)}" if removed else ""))
+    print("state.json / trust.json 未动。")
+    return 0
+
+
+def _split_junk(raw: str) -> list[str]:
+    if "\n" in raw:
+        return [x.strip() for x in raw.splitlines() if x.strip()]
+    return [x.strip() for x in raw.split(",") if x.strip()]
+
+
+def cmd_reset(a) -> int:
+    """清空台账。**必须显式确认**，因为这是不可逆的。"""
+    if not a.yes_i_know:
+        return die(7,
+                   "[拒绝] 这会删掉整个结论台账与信任分历史。",
+                   "       确认要清空请加 --yes-i-know",
+                   "       只想起个备份请用：orchestrate.py backup")
+    for f in (STATE, TRUST):
+        if f.exists():
+            f.unlink()
+            print(f"已删除 {f.name}")
+    print("台账已清空。")
+    return 0
+
+
 def cmd_doctor(a) -> int:
     print(f"# 前置检查 · agent-delegation-contract v{VERSION}\n")
     errs = 0
@@ -1701,6 +1787,17 @@ def main() -> int:
     p.add_argument("--port", default=None,
                    help="额外探测这个端口（如桥接的 54200），带 3 次重试")
     p.set_defaults(fn=cmd_doctor)
+
+    sub.add_parser("backup",
+                   help="备份 state.json / trust.json（清理前必跑）").set_defaults(fn=cmd_backup)
+
+    p = sub.add_parser("clean", help="只清缓存，绝不碰台账")
+    p.add_argument("--junk", default=None, help="额外要删的路径（逗号分隔）")
+    p.set_defaults(fn=cmd_clean)
+
+    p = sub.add_parser("reset", help="清空台账（需 --yes-i-know）")
+    p.add_argument("--yes-i-know", dest="yes_i_know", action="store_true")
+    p.set_defaults(fn=cmd_reset)
 
     p = sub.add_parser("contract-draft", help="起草契约（执行方用）")
     p.add_argument("node")
