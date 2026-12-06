@@ -1240,10 +1240,36 @@ def cmd_contract_review(a) -> int:
 
 
 def cmd_contract_active(a) -> int:
-    if not a.by_user:
+    """
+    批准契约转 active。
+
+    两种批准方式：
+      --by-user          用户批准（无额外约束）
+      --by-agent <名字>   Agent 自批（**必须** --why，且留痕，有轮次上限）
+
+    为什么允许自批：
+      2026-12-06 用户定：后续任务没有用户派单，管理 agent 自己派单。
+      如果死死要求 --by-user，换轮时会卡死。
+
+    但自批不等于无约束：
+      · 必须写 --why（为什么这一步该由我批，而不是等人）
+      · 必须写 --risk（这一步最坏会怎样）
+      · 每次自批都记进 review_log，事后可查
+      · 同一节点自批 **≤3 次**（超过说明在反复自我放权）
+      · 含删除动作的凭据、或路径 >12 条时，**拒绝自批**（这类必须人批）
+    """
+    # ── 批准人判定
+    if a.by_user:
+        approver = a.by or "用户"
+        self_approved = False
+    elif a.by_agent:
+        approver = a.by_agent
+        self_approved = True
+    else:
         return die(6,
-                   "[拒绝] 只有用户能批准契约（--by-user）",
-                   "       执行方自己把契约批成 active = 给自己放权，禁止。")
+                   "[拒绝] 必须指定批准人：--by-user 或 --by-agent <名字>",
+                   "       执行方不写批准人就把契约批成 active = 给自己放权，禁止。")
+
     d = jload(STATE, {"nodes": {}})
     n = d.get("nodes", {}).get(a.node)
     if not n:
@@ -1257,6 +1283,41 @@ def cmd_contract_active(a) -> int:
     missing = [k for k in REQUIRED if not n.get(k)]
     if missing:
         return die(5, f"[拒绝] 契约缺字段，不许生效：{', '.join(missing)}")
+
+    # ── 自批的三道额外闸门
+    if self_approved:
+        log = [x for x in (n.get("review_log") or [])
+               if x.get("action") == "active" and x.get("self_approved")]
+        LIMIT = 3
+        if len(log) >= LIMIT:
+            return die(7,
+                       f"[拒绝] 本节点已自批 {len(log)} 次，达到上限 {LIMIT}。",
+                       "       反复给自己放权说明契约反复被推翻 —— 该停下回报用户。",
+                       f"       要突破上限，请用户执行：contract-active {a.node} --by-user")
+
+        paths = n.get("allowed_paths") or []
+        # 硬上限：路径太多或含删除动作 → 必须人批
+        if len(paths) > 12:
+            return die(8,
+                       f"[拒绝] 契约有 {len(paths)} 条路径（上限 12），不能自批。",
+                       "       范围这么大，出错代价超出「同一轮内增补」的合理范围。",
+                       f"       请用户执行：contract-active {a.node} --by-user")
+        del_mark = [p for p in paths
+                    if re.search(r"删除|删掉|remove|delete|^\s*-", p, re.I)]
+        if del_mark:
+            return die(8,
+                       "[拒绝] 契约含删除类动作，不能自批。",
+                       f"       命中：{del_mark[:3]}",
+                       "       删除是静默失效，必须人批。")
+
+        if not a.why:
+            return die(9,
+                       "[拒绝] 自批必须写 --why（为什么这一步该由我批）",
+                       "       不写的自批等于没留痕，事后无法抽查。")
+        if not a.risk:
+            return die(9,
+                       "[拒绝] 自批必须写 --risk（这一步最坏会怎样）",
+                       "       写不出最坏情况，说明还没评估清楚。")
 
     # 批准前必须已有需求说明（否则执行方是自己给自己出题）
     root = _workdir(a.node, Path(a.base) if getattr(a, "base", None) else None)
@@ -1273,11 +1334,27 @@ def cmd_contract_active(a) -> int:
 
     n["state"] = "active"
     n["confirmed_at"] = now()
-    n["confirmed_by"] = a.by or "用户"
-    n.setdefault("review_log", []).append(
-        {"at": now(), "action": "active", "by": n["confirmed_by"]})
+    n["confirmed_by"] = approver
+    n["self_approved"] = self_approved
+    entry = {"at": now(), "action": "active", "by": approver,
+             "self_approved": self_approved}
+    if self_approved:
+        entry["why"] = a.why
+        entry["risk"] = a.risk
+    n.setdefault("review_log", []).append(entry)
     jsave(STATE, d)
-    print(f"OK  {a.node}: {cur} → **active**（用户 {n['confirmed_by']} 于 {n['confirmed_at']} 批准）")
+
+    if self_approved:
+        cnt = len([x for x in n["review_log"]
+                   if x.get("action") == "active" and x.get("self_approved")])
+        print(f"OK  {a.node}: {cur} → **active**")
+        print(f"    ⚠ **自批**（{approver}）第 {cnt}/3 次　{now()}")
+        print(f"    理由：{a.why}")
+        print(f"    风险：{a.risk}")
+        print(f"    → 已记入 review_log，事后可查。用完 3 次后必须用户批。")
+    else:
+        print(f"OK  {a.node}: {cur} → **active**"
+              f"（用户 {approver} 于 {n['confirmed_at']} 批准）")
     return 0
 
 
@@ -1918,11 +1995,16 @@ def main() -> int:
     p.add_argument("node")
     p.set_defaults(fn=cmd_contract_review)
 
-    p = sub.add_parser("contract-active", help="批准转 active（仅用户）")
+    p = sub.add_parser("contract-active",
+                       help="批准转 active（用户批，或 Agent 自批但留痕有上限）")
     p.add_argument("node")
     p.add_argument("--by-user", dest="by_user", action="store_true",
-                   help="必须加，证明是用户批的")
-    p.add_argument("--by", default=None, help="谁批的")
+                   help="用户批准")
+    p.add_argument("--by-agent", dest="by_agent", default=None,
+                   help="Agent 自批（必须同时给 --why 和 --risk）")
+    p.add_argument("--why", default=None, help="自批理由（为什么该我批）")
+    p.add_argument("--risk", default=None, help="自批风险评估（最坏会怎样）")
+    p.add_argument("--by", default=None, help="谁批的（--by-user 时用）")
     p.add_argument("--base", default=None, help="工作目录根")
     p.set_defaults(fn=cmd_contract_active)
 
