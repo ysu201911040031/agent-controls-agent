@@ -136,7 +136,17 @@ orchestrate.py owner <节点>
 6. **已有回收单** → human（活交上来了，等人验收）
 7. 其它 → agent
 
-**它同时是硬闸门**：`owner == human` 时 `dispatch-note` 直接 `exit=6` 拒绝派单。
+**它同时是两处硬闸门**：
+
+| 命令 | 条件 | 结果 |
+|---|---|---|
+| `dispatch-note` | `owner == human` | `exit=6` 拒绝派单 |
+| `contract-active` | `owner == human` **且是 agent 自批** | `exit=6` 拒绝批准 |
+
+> **`contract-active` 这条的道理**：如果节点已经跑不动了（预算超了 / 被拒太多次），
+> 再批一份新契约等于「在已经推不动的车上再加货」。
+> **用户亲批仍然允许**（`--by-user`）—— 人有权强行推。
+
 **接进判断才算数，只加字段不算。**
 
 **这条来自 AO 的设计精华**（`kanban.go:230` 的 `aoOwnsNextStep`）：
@@ -149,6 +159,13 @@ orchestrate.py owner <节点>
 > **引用宣传语当设计依据，正是我自己文档里批评的错。**
 
 ---
+
+## 证据落盘 / 预算收口（细节见 references）
+
+| 机制 | 一句话 | 细节 |
+|---|---|---|
+| **证据完整落盘** | `claim` 的输出**不截断**写入 `03-记录/evidence/NNN.txt`，state 只存引用 + sha256。被拒的也落盘（`NNN-rejected.txt`）| [mechanisms.md](references/mechanisms.md) |
+| **预算超限收口** | 超限时 `dispatch-note` 返回 `exit=10`，要求**交回收单而不是报错**（抄 CrewAI `max_iter` 的做法，保住已有成果）| 同上 |
 
 ## 核心概念（19 条，按重要性）
 
@@ -455,6 +472,19 @@ python scripts/orchestrate.py rollback <节点> --to base --force
 **什么时候拍**：契约批准后（基线）/ 每完成一件 / merge 前。
 
 **保留策略**：最近 10 个 + **基线永远保留**。
+
+**指纹 = 快照内容 + 产生它的代码版本**（`VERSION` + `orchestrate.py` 的 sha256）。
+
+> **为什么要加代码版本**：autoloop 的重建指纹只含 `evolve.ts`（投影）+ `credentials.ts`
+> + `master.key`，**不含 `decide.ts`（决策）**。后果是
+> **修好一个决策 bug 后，旧日志里被污染的行原封不动留着** —— 因为「重建」不会触发。
+>
+> 我的场景：`orchestrate.py` 一个文件既是投影也是决策。
+> 如果指纹只看快照内容，「同一份快照在 v1.10 和 v1.11 下含义不同」就抓不出来。
+
+`rollback` 时会对比代码版本，变了就警告：
+> ⚠ **代码版本变了**：快照产生时 1.10（…）／现在 1.11（…）
+> 旧数据可能含旧版本的 bug 污染行。回滚后建议跑一次 checkpoint 拍新快照。
 
 **`rollback` 只回滚元数据**（契约/台账/跳过/预算），**不动磁盘文件**。
 文件改动要用 `git checkout` 或 `workspace-drop`。

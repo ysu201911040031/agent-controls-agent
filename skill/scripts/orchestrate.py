@@ -22,6 +22,7 @@ agent-delegation-contract · 编排工具（纯标准库，无第三方依赖）
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -313,6 +314,47 @@ def cmd_claim(a) -> int:
         claimed_n = _tonum(only_m.group(1))
 
     out_lines = [ln for ln in out.splitlines() if ln.strip()]
+
+    # 证据目录（成功/失败都要用，所以提前算）
+    # 依据 autoloop：**失败的尝试也是证据** —— 它的 #211 就是靠"每次尝试的 usage 分别看"
+    # 才算清 111 万 Token 的。被拒的 claim 输出同样要留。
+    #
+    # 踩过的坑：`n["workdir"]` 已经指向 `work/<节点>`。
+    # 如果再用 `_workdir(node, workdir)` 会**再套一层** →
+    # `work/E1/work/E1/03-记录/evidence/001.txt`。
+    # 这个 bug 只在「先 active（写入 workdir）再 claim」的路径上出现。
+    _wd = n.get("workdir")
+    if _wd and Path(_wd).is_dir():
+        ev_root = Path(_wd)                     # 已经是 work/<节点>
+    else:
+        ev_root = _workdir(a.node, Path.cwd())  # 还没 active，自己拼
+    ev_dir = ev_root / "03-记录" / "evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    seq = len(claims) + 1
+    digest = hashlib.sha256(out.encode("utf-8", "replace")).hexdigest()
+
+    def _dump_evidence(verdict: str) -> str:
+        """把完整输出落盘，返回相对路径。**不截断。**"""
+        f = ev_dir / f"{seq:03d}{'' if verdict == 'ok' else '-rejected'}.txt"
+        head = (
+            f"# 证据 {seq} · {a.node} · {verdict.upper()}\n"
+            f"# 登记时间：{now()}\n"
+            f"# 结论：{text}\n"
+            f"# 命令：{a.verify}\n"
+            f"# 期望命中：{a.expect or '(未指定)'}\n"
+            f"# 退出码：{code}　输出 {len(out_lines)} 行 / {len(out)} 字符\n"
+            f"# sha256：{digest}\n"
+        )
+        if verdict != "ok":
+            head += (f"# 被拒原因：数量核对不符（声称 {claimed_n}，实际 {len(out_lines)} 行）\n"
+                     f"# **被拒的输出也是证据** —— 它证明了当时的命令实际看到了什么。\n")
+        head += (f"#\n"
+                 f"# 这份文件是**原始输出**，未经截断。state.json 只存它的引用。\n"
+                 f"{'#' * 66}\n\n")
+        f.write_text(head + out, encoding="utf-8", newline="\n")
+        # 相对路径的基准是 ev_root（= work/<节点>），不是再套一层
+        return f.relative_to(ev_root).as_posix()
+
     if claimed_n is not None:
         actual_n = len(out_lines)
         # 容忍 +1：grep 可能同时命中定义/声明
@@ -322,10 +364,25 @@ def cmd_claim(a) -> int:
             # 2026-12-07 修：原来只在成功时 _tick，失败的 claim 不记账
             # → 预算会低估，越返工越低估，最后"看起来还有预算"
             _tick(n, "claim-rejected")
+            rej_file = _dump_evidence("rejected")
+            # 把被拒的也记进 claims（带 rejected 标记），这样事后能查"当时看到了什么"
+            claims.append({
+                "at": now(), "text": text, "kind": "rejected",
+                "verify": a.verify, "expect": a.expect or "",
+                "exit": code,
+                "evidence_file": rej_file,
+                "evidence_sha256": digest,
+                "output_chars": len(out), "output_lines": len(out_lines),
+                "output_head": "\n".join(out_lines[:3])[:400],
+                "claimed_n": claimed_n,
+                "why_rejected": f"声称 {claimed_n}，实际 {actual_n} 行",
+                "matched": matched, "cwd": a.cwd or "", "node": a.node,
+            })
             jsave(STATE, d)
             print()
             print(f"[拒绝] 结论说「{claimed_n}」，但命令实际输出 {actual_n} 行。")
             print(f"       结论：{text[:70]}")
+            print(f"       完整输出已存 → {rej_file}")
             print()
             print("       这两种情况都算不合格：")
             print(f"         · 输出行数（{actual_n}）远多于声称（{claimed_n}）→ 结论可能错")
@@ -342,11 +399,33 @@ def cmd_claim(a) -> int:
                 print(f"         {ln[:104]}")
             return die(7, "")
 
+    # 证据输出：**完整落盘，state 只存引用 + hash**
+    #
+    # 为什么改（2026-12-07，读完 CrewAI + autoloop 后）：
+    #   原来是 `"output": out[:4000]` —— **超过 4000 字的证据被截断**。
+    #   Qt 场景里编译错误 / grep 全仓结果经常几千行，一截断，
+    #   "这条结论有据"就变成了"这条结论有前半段据"。
+    #
+    # 抄了两条：
+    #   · CrewAI `deferred_tool_result_reader.py`：超大工具结果外置，
+    #     上下文里只放引用（它按 5% 分段读，我不需要那么细）
+    #   · autoloop 能力凭据：**凭据不落 state，落推导/引用**
+    #     （它是 HMAC(seq,key) 推导，我用 sha256 引用 + 完整文件）
+    # 证据目录：**从节点记录的 workdir 推**（不靠 cwd，cwd 可能指向别处）
+    # 注意：ev_dir / seq / digest / _dump_evidence 已在上面算过（被拒分支也要用）
+    ok_file = _dump_evidence("ok")
+
     claims.append({
         "at": now(), "text": text, "kind": "fact",
         "verify": a.verify, "expect": a.expect or "",
-        "exit": code, "output": out[:4000],
+        "exit": code,
+        # 只存引用 + 指纹，**不存全文**
+        "evidence_file": ok_file,
+        "evidence_sha256": digest,
+        "output_chars": len(out),
         "output_lines": len(out_lines),
+        # 前 3 行摘要留着方便人扫（不是证据本体）
+        "output_head": "\n".join(out_lines[:3])[:400],
         "claimed_n": claimed_n,
         "matched": matched, "cwd": a.cwd or "", "node": a.node,
     })
@@ -356,7 +435,9 @@ def cmd_claim(a) -> int:
     print(f"OK  已登记并验证通过")
     print(f"    结论：{text[:76]}")
     print(f"    命令：{a.verify[:76]}")
-    print(f"    输出 {len(out_lines)} 行，命中 {a.expect!r}")
+    print(f"    输出 {len(out_lines)} 行 / {len(out):,} 字符，命中 {a.expect!r}")
+    print(f"    证据全文 → {claims[-1]['evidence_file']}")
+    print(f"              sha256 {digest[:16]}…（state 里只存引用，不存全文）")
     if claimed_n is not None:
         print(f"    数量核对：结论说 {claimed_n}，输出 {len(out_lines)} 行（通过）")
     _budget_warn(n, "（登记一条结论后）")
@@ -1460,6 +1541,32 @@ def cmd_contract_active(a) -> int:
                    f"       补：{brief}")
     n["workdir"] = str(root)
 
+    # 批准前检查「下一手归谁」
+    #
+    # 依据 AO 的 `aoOwnsNextStep`：owner 是**判断**不是展示。
+    # 只有 agent 该动手时才允许把契约推到 active；
+    # 如果 owner 已经是 human（预算超了/被拒太多次），
+    # 再批新契约等于「在已经跑不动的节点上再加活」。
+    _o = derive_owner(n)
+    if _o == "human" and not a.by_user:
+        _why = []
+        _b = n.get("budget") or {}
+        if int(_b.get("turns") or 0) > TURN_LIMIT_DEFAULT:
+            _why.append(f"预算已超（turn {_b.get('turns')}/{TURN_LIMIT_DEFAULT}）")
+        if _depth_of(n) > MAX_DEPTH:
+            _why.append(f"层数已超（depth {_depth_of(n)}/{MAX_DEPTH}）")
+        if len(n.get("ws_failures") or []) >= 2:
+            _why.append(f"工作区已失败 {len(n.get('ws_failures'))} 次")
+        if int(n.get("receipt_repairs") or 0) >= 3:
+            _why.append(f"回收单已被拒 {n.get('receipt_repairs')} 次")
+        print(f"[拒绝] 「下一手不该归 agent」—— 这个节点已经跑不动了。", file=sys.stderr)
+        for w in _why:
+            print(f"       · {w}", file=sys.stderr)
+        print(f"       查：orchestrate.py owner {a.node}", file=sys.stderr)
+        print(f"       要么先 `skip`/`rollback` 把节点收口，要么由用户亲批（--by-user）。",
+              file=sys.stderr)
+        return die(6, "")
+
     n["state"] = "active"
     n["confirmed_at"] = now()
     n["confirmed_by"] = approver
@@ -2481,11 +2588,27 @@ def cmd_checkpoint(a) -> int:
     }
 
     # 指纹：内容变了才值得存
-    fp_raw = json.dumps(snap, ensure_ascii=False, sort_keys=True, default=str)
+    # 指纹 = 快照内容 + **产生这份快照的代码版本**
+    #
+    # 为什么要加代码版本（2026-12-07 读完 autoloop 后发现的同一个洞）：
+    #   autoloop 的重建指纹只含 `evolve.ts`（投影）+ `credentials.ts` + `master.key`，
+    #   **不含 `decide.ts`（决策）**。
+    #   后果：**修好一个决策 bug 后，旧日志里被污染的行原封不动留着** ——
+    #   因为「重建」压根不会触发。
+    #
+    #   我的场景：`orchestrate.py` 一个文件既是投影也是决策。
+    #   如果指纹只看快照内容，那么「同一份快照在 v1.10 和 v1.11 下含义不同」
+    #   这件事就抓不出来 —— 回滚到旧 checkpoint 会得到**当代码解释的旧数据**。
+    code_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
+    fp_raw = json.dumps(
+        {"v": VERSION, "code": code_sha, "snap": snap},
+        ensure_ascii=False, sort_keys=True, default=str)
     fp = str(abs(hash(fp_raw)) % (10 ** 12))
     entry["fingerprint"] = fp
+    entry["code_version"] = VERSION
+    entry["code_sha256"] = code_sha
     if cps and cps[-1].get("fingerprint") == fp:
-        print(f"（和上一个检查点内容相同，未重复存）")
+        print(f"（和上一个检查点完全相同（内容 + 代码版本），未重复存）")
         return 0
 
     cps.append(entry)
@@ -2566,6 +2689,16 @@ def cmd_rollback(a) -> int:
         print(f"  台账 {len(n.get('claims') or [])} → "
               f"{len((target.get('snapshot') or {}).get('claims') or [])}")
         print()
+        # 代码版本变了 → 旧快照可能语义不同
+        cur_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
+        old_sha = target.get("code_sha256")
+        if old_sha and old_sha != cur_sha:
+            print(f"⚠ **代码版本变了**：")
+            print(f"    快照产生时 {target.get('code_version')}（{old_sha[:8]}）")
+            print(f"    现在       {VERSION}（{cur_sha[:8]}）")
+            print(f"    旧数据可能含旧版本的 bug 污染行（autoloop 的 #67 就是这样）")
+            print(f"    回滚后建议：跑一次 checkpoint 拍新快照，别拿旧的当基线")
+            print()
         print("这**只回滚元数据**（契约/台账/跳过/预算），不动磁盘文件。")
         print("磁盘文件要用 git checkout / workspace-drop 回退。")
         print()
@@ -2885,6 +3018,21 @@ def cmd_dispatch_note(a) -> int:
     n = d.get("nodes", {}).get(a.node)
     if not n:
         return die(3, f"[拒绝] 没有节点 {a.node!r}")
+
+    # 预算硬闸门：**超限就不许再派活**
+    #
+    # 依据 CrewAI `agent_executor.py`：`max_iter` 超限时**强制要答案**而不是报错。
+    # 它的做法比我原来好：报错会让整轮卡住，强制收口能拿到已有成果。
+    b = n.get("budget") or {}
+    if int(b.get("turns") or 0) > TURN_LIMIT_DEFAULT or \
+       int(b.get("tokens") or 0) > TOKEN_LIMIT_DEFAULT:
+        print(f"[拒绝] 预算已超限，不再生成派单。", file=sys.stderr)
+        print(f"       turn {b.get('turns', 0)}/{TURN_LIMIT_DEFAULT}　"
+              f"token {b.get('tokens', 0)}/{TOKEN_LIMIT_DEFAULT}", file=sys.stderr)
+        print(f"       按 CrewAI 的做法：**不要再派新活，直接交回收单**（receipt）。", file=sys.stderr)
+        print(f"       把没做完的写进 `not_done`，下一轮再继续 —— 这样已有成果不丢。", file=sys.stderr)
+        print(f"       或者 `skip` 掉剩下的，收口。", file=sys.stderr)
+        return die(10, "")
 
     # 层数熔断：超了就不许再生成派单（= 不许再派活）
     bad = check_depth(n, a.node)
