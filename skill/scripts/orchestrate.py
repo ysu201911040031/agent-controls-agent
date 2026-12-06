@@ -2738,6 +2738,185 @@ def _budget_warn(n: dict, where: str = "") -> None:
         print(f"（预算已用 {pct_t:.0f}% / {pct_k:.0f}%，接近上限）")
 
 
+def cmd_dispatch_note(a) -> int:
+    """
+    生成**派单正文里必须带的那段"怎么用工具"**。
+
+    为什么需要（2026-12-07 诊断出来的）：
+      38 个命令，真实任务只用了 10 个。三个真实缺口：
+        · 改源码 14 次，开 worktree **0 次** → 越界污染主仓库
+        · 工具调用 294 次，budget **0 次** → 上限从没生效
+        · 报告里 5 处"做不了"，skip **0 次** → 全是口头说，没留档
+
+      **不是命令多余，是执行方不知道有这些命令。**
+      所以不删命令，改成：**按契约内容自动带出"这次该用哪几个"。**
+
+    判据（全部机械可判，不看人脸色）：
+      · allowed_paths 含源码后缀        → 必须 workspace（隔离）
+      · allowed_paths 数量 > 3          → 必须 budget（容易烧穿）
+      · done_when 里有"删/删掉/移除"     → 必须 claim（删前给等价入口证据）
+      · 一定有                         → claim / receipt / skip
+    """
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+
+    paths = [p.replace("\\", "/") for p in (n.get("allowed_paths") or [])]
+    done = n.get("done_when") or []
+    alltext = " ".join(paths) + " " + " ".join(str(x) for x in done)
+
+    SRC = re.compile(r"\.(cpp|h|hpp|c|cc|ui|qss|pro|pri|py|js|ts)$", re.I)
+    has_src = any(SRC.search(p) for p in paths)
+    many_paths = len(paths) > 3
+    has_delete = bool(re.search(r"删|移除|remove|delete", alltext, re.I))
+
+    P = "python scripts/orchestrate.py"
+    L = []
+    L.append(f"## 【工具用法 · {a.node}】")
+    L.append("")
+    L.append("> 下面这些命令**不是可选项**。按顺序用，收工时我会核。")
+    L.append("")
+
+    step = 1
+    if has_src:
+        L.append(f"### {step}. 动手前：开独立工作区（**必须**）")
+        L.append("")
+        L.append("```bash")
+        L.append(f"{P} workspace {a.node} --repo <主仓库> --allow-dirty")
+        L.append("```")
+        L.append("")
+        L.append("**为什么**：上轮有 14 次改源码**没开 worktree**，越界改的东西")
+        L.append("直接污染主仓库，分不清谁改的，最后只能手动 `git checkout` 回退。")
+        L.append("")
+        L.append("改完过闸：")
+        L.append("")
+        L.append("```bash")
+        L.append(f"{P} workspace-check {a.node}")
+        L.append("```")
+        L.append("")
+        L.append("契约外的改动 → `exit=8` 直接判不合格。")
+        L.append("")
+        step += 1
+
+    L.append(f"### {step}. 每条结论都要举证（**不是提醒，是硬闸门**）")
+    L.append("")
+    L.append("```bash")
+    L.append(f'{P} claim {a.node} \\')
+    L.append('    --text "某某函数全仓共 3 处命中" \\')
+    L.append('    --verify "git -C <repo> grep -n X -- \'*.cpp\'" \\')
+    L.append('    --expect "CalibrationApi.cpp:58"')
+    L.append("```")
+    L.append("")
+    L.append("**三条硬规则**：")
+    L.append("- `--expect` 填**稳定的符号名**，不要填行号 —— 行号会因别人的改动而变")
+    L.append("- 说「N 处」就必须真输出 N 行，差一行都拒收（`exit=7`）")
+    L.append("- 「我检查过了」不是证据，要给**能重跑的命令**")
+    L.append("")
+    step += 1
+
+    if has_delete:
+        L.append(f"### {step}. 要删东西之前：先证明别处有等价入口")
+        L.append("")
+        L.append("```bash")
+        L.append(f'{P} claim {a.node} \\')
+        L.append('    --text "btnX 在第三页有等价入口：Y.cpp:NNN 调用同一条 stop()" \\')
+        L.append('    --verify "git -C <repo> grep -n \'stop()\' -- \'View/Z/*\'" \\')
+        L.append('    --expect "Z.cpp:398"')
+        L.append("```")
+        L.append("")
+        L.append("**拿不出这条 → 判「不可删」，用 `skip` 留档，不许先删了再看。**")
+        L.append("")
+        L.append("> 上一轮的真实教训：我判「这个按钮可以删，另一页有等价入口」，")
+        L.append("> 实际另一页那个同名 API 走的是**完全不同的路径**，删了会静默失效")
+        L.append("> （能编译、界面还在、点下去没反应）。")
+        L.append("")
+        step += 1
+
+    L.append(f"### {step}. 做不了的立刻 skip 留档（**不许只口头说**）")
+    L.append("")
+    L.append("```bash")
+    L.append(f'{P} skip {a.node} --item "btnY" \\')
+    L.append('    --reason no-evidence \\')
+    L.append('    --why "拿不出等价入口的 文件:行号" \\')
+    L.append('    --tried "查了 3 个目录，grep 0 命中"')
+    L.append("```")
+    L.append("")
+    L.append("`--reason` 三选一：`no-evidence`（拿不出证据）/ "
+             "`blocked`（外部条件没就绪）/ `out-of-scope`（要动契约外文件）")
+    L.append("")
+    L.append("**跳过 ≠ 失败。跳过 = 记一笔、继续做下一件。**")
+    L.append("")
+    L.append("> 上轮报告里 5 处「做不了」，**一处没留档**，全是口头说，")
+    L.append("> 收工时我根本不知道哪些是真做不了。")
+    L.append("")
+    step += 1
+
+    L.append(f"### {step}. 交活：结构化回收单（**不收散文**）")
+    L.append("")
+    L.append("```bash")
+    L.append(f"{P} receipt-schema          # 看模板")
+    L.append(f"{P} receipt {a.node} --file r3-receipt.json")
+    L.append("```")
+    L.append("")
+    L.append("六字段：`status` / `changed` / `evidence` / `not_done` / `next` / `budget`")
+    L.append("")
+    L.append("两处会直接拒收：")
+    L.append("- `evidence` 写「我检查过了」→ `exit=5`")
+    L.append("- `status=done` 但 `not_done` 非空 → `exit=5`（自相矛盾）")
+    L.append("")
+
+    if many_paths:
+        L.append(f"### {step+1}. 预算：`claim`/`receipt` 会自动记账，但**你要盯着**")
+        L.append("")
+        L.append("```bash")
+        L.append(f"{P} budget {a.node}")
+        L.append("```")
+        L.append("")
+        L.append(f"契约有 {len(paths)} 条路径，**很容易烧穿**（上限 15 turn / 50k token）。")
+        L.append("")
+        L.append("> 上轮工具调用 **294 次**，budget 一次没查 —— 上限从没生效。")
+        L.append("")
+        L.append("超 80% 会提醒；超上限就**停下，skip 或拆小**，不要硬推。")
+        L.append("")
+
+    L.append("---")
+    L.append("")
+    L.append("## 【打扰纪律 · 学 autoloop】")
+    L.append("")
+    L.append("**平时不打扰。只有这四类事发卡片：**")
+    L.append("")
+    L.append("| 类型 | 例子 |")
+    L.append("|---|---|")
+    L.append("| **删数据** | 删控件、删文件、清表 |")
+    L.append("| **停服** | 重启、停进程、改端口 |")
+    L.append("| **花钱** | 调外部付费 API |")
+    L.append("| **对外发** | 发邮件、发消息、push 到远端 |")
+    L.append("")
+    L.append("**其余全部自己决定，做完再说。**")
+    L.append("")
+    L.append("进度汇报**不要**做成阻塞式提问 —— 上轮有 31 次提问，"
+             "其中约 4 次真需要选择，**累计等了 10.33 小时**。")
+    L.append("")
+
+    out = "\n".join(L)
+
+    if a.write:
+        wt = Path(a.write)
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        wt.write_text(out, encoding="utf-8", newline="\n")
+        print(f"OK  已写入 {wt}")
+        print(f"    {len(L)} 行｜触发规则："
+              + "，".join(filter(None, [
+                  "含源码→workspace" if has_src else "",
+                  f"{len(paths)} 路径→budget" if many_paths else "",
+                  "含删除→删前举证" if has_delete else "",
+              ])))
+    else:
+        print(out)
+    return 0
+
+
 def cmd_contract_show(a) -> int:
     d = jload(STATE, {"nodes": {}})
     n = d.get("nodes", {}).get(a.node)
@@ -3399,6 +3578,12 @@ def main() -> int:
     p.add_argument("--id", required=True)
     p.add_argument("--by", default="manager")
     p.set_defaults(fn=cmd_adopt)
+
+    p = sub.add_parser("dispatch-note",
+                       help="按契约内容自动生成「派单里必须带的工具用法」")
+    p.add_argument("node")
+    p.add_argument("--write", default=None, help="写到文件；不给则打到屏幕")
+    p.set_defaults(fn=cmd_dispatch_note)
 
     a = ap.parse_args()
     return a.fn(a)
