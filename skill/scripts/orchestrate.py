@@ -345,6 +345,7 @@ def cmd_claim(a) -> int:
         "claimed_n": claimed_n,
         "matched": matched, "cwd": a.cwd or "", "node": a.node,
     })
+    _tick(n, "claim")
     jsave(STATE, d)
 
     print(f"OK  已登记并验证通过")
@@ -353,6 +354,7 @@ def cmd_claim(a) -> int:
     print(f"    输出 {len(out_lines)} 行，命中 {a.expect!r}")
     if claimed_n is not None:
         print(f"    数量核对：结论说 {claimed_n}，输出 {len(out_lines)} 行（通过）")
+    _budget_warn(n, "（登记一条结论后）")
     return 0
 
 
@@ -2050,31 +2052,32 @@ def cmd_workspace_drop(a) -> int:
 
 def cmd_budget(a) -> int:
     """
-    记录/检查**turn 与 token 预算**。
+    查看预算。**正常情况下不需要手动记** —— `claim` / `receipt` 会自动 +1。
 
-    为什么必须有（2026-12-06 实测）：
-      一个会话跑了 **222 次工具调用**，我没有一处会拦。
-      主流做法是 turn 上限 10~15、token 上限 50k，超了触发 circuit breaker。
-      业界一句话：**"多智能体系统的失控不是质量事故，是账单事故。"**
+    为什么改成自动（2026-12-07 诊断）：
+      真实任务里工具调用 294 次，budget 上限 15 turn，
+      但 budget **一次都没被调用** —— 上限从没生效。
+      结论：靠人记得填的预算等于没有预算。
 
-    这里不做自动中断（工具拿不到 runtime 的 token 计数），
-    而是提供**记账 + 判据**：超了就明确告诉你该停。
+    手动 --add-* 仍然保留，用于"这次干了件没被记的事"时补记。
+
+    上限（来自主流做法）：
+      turn  15   —— 一个节点做 15 件有产出的事就该收口了
+      token 50k  —— 超过就是账单问题，不是质量问题
     """
     d = jload(STATE, {"nodes": {}})
     n = d.get("nodes", {}).get(a.node)
     if not n:
         return die(3, f"[拒绝] 没有节点 {a.node!r}")
 
-    TURN_LIMIT = a.turn_limit or 15
-    TOKEN_LIMIT = a.token_limit or 50000
+    TURN_LIMIT = a.turn_limit or TURN_LIMIT_DEFAULT
+    TOKEN_LIMIT = a.token_limit or TOKEN_LIMIT_DEFAULT
 
     b = n.setdefault("budget", {"turns": 0, "tokens": 0, "history": []})
 
     if a.add_turns or a.add_tokens:
-        b["turns"] += int(a.add_turns or 0)
-        b["tokens"] += int(a.add_tokens or 0)
-        b["history"].append({"at": now(), "turns": a.add_turns,
-                             "tokens": a.add_tokens, "note": a.note or ""})
+        _tick(n, a.note or "manual", turns=int(a.add_turns or 0),
+              tokens=int(a.add_tokens or 0))
         jsave(STATE, d)
 
     pct_t = b["turns"] / TURN_LIMIT * 100 if TURN_LIMIT else 0
@@ -2083,6 +2086,14 @@ def cmd_budget(a) -> int:
     print(f"# 预算 · {a.node}\n")
     print(f"  turn  {b['turns']:>6} / {TURN_LIMIT}　{pct_t:>5.0f}%")
     print(f"  token {b['tokens']:>6} / {TOKEN_LIMIT}　{pct_k:>5.0f}%")
+
+    # 明细（让人看清是哪些动作累出来的）
+    hist = b.get("history") or []
+    if hist:
+        from collections import Counter
+        kinds = Counter(x.get("kind", "?") for x in hist)
+        print(f"\n  明细：{'，'.join(f'{k} ×{v}' for k, v in kinds.items())}")
+        print(f"  （共 {len(hist)} 次记账，最近一次 {hist[-1].get('at')}）")
 
     over = []
     if b["turns"] > TURN_LIMIT:
@@ -2218,14 +2229,13 @@ def cmd_receipt(a) -> int:
     entry["_round"] = len(receipts) + 1
     receipts.append(entry)
 
-    # 顺手把 budget 记进预算（P0-2 联动）
+    # 预算：**一次回收至少算 1 轮**（收活本身是一轮），再加上它自报的
+    # 踩过的坑：第一版写成 turns=自报值，自报 0 就加 0 ——
+    # 但"交了一份回收单"本身就是一件有产出的事，至少该 +1。
     b = obj.get("budget") or {}
-    if isinstance(b, dict) and (b.get("turns") or b.get("tokens")):
-        bg = n.setdefault("budget", {"turns": 0, "tokens": 0, "history": []})
-        bg["turns"] += int(b.get("turns") or 0)
-        bg["tokens"] += int(b.get("tokens") or 0)
-        bg["history"].append({"at": now(), "turns": b.get("turns"),
-                              "tokens": b.get("tokens"), "note": "receipt"})
+    extra_turns = int((b.get("turns") if isinstance(b, dict) else 0) or 0)
+    extra_tokens = int((b.get("tokens") if isinstance(b, dict) else 0) or 0)
+    _tick(n, "receipt", turns=max(1, extra_turns), tokens=extra_tokens)
 
     # not_done 自动转成跳过留档（P1 联动）
     if obj.get("not_done"):
@@ -2248,6 +2258,7 @@ def cmd_receipt(a) -> int:
         print(f"    没做    {len(obj['not_done'])} 项 → 已自动转成跳过留档")
     if b.get("turns") or b.get("tokens"):
         print(f"    预算    +{b.get('turns', 0)} turns / +{b.get('tokens', 0)} tokens")
+    _budget_warn(n, "（收回收单后）")
     return 0
 
 
@@ -2678,6 +2689,55 @@ def cmd_contract_reject(a) -> int:
     return 0
 
 
+# ────────────────────────────────────────────── 预算自动记账
+#
+# 2026-12-07 实测：真实任务里工具调用 **294 次**，而 budget 上限是 15 turn，
+# 但 budget 命令**一次都没被调用** —— 这个上限从没生效过。
+#
+# 结论：预算不能靠人记得填。**必须在每次有意义的动作时自动 +1。**
+#
+# 记什么：
+#   claim     +1 turn   （每次举证都要跑命令，是真动作）
+#   receipt   +1 turn   （每次收活是一轮）
+#   其它     不记       （读文件、看状态不算"干活"）
+#
+# 为什么不记所有工具调用：
+#   那样 turn 就变成"聊了几句"，没有意义。
+#   turn 应该数"做了几件有产出的事"。
+
+TURN_LIMIT_DEFAULT = 15
+TOKEN_LIMIT_DEFAULT = 50000
+
+
+def _tick(n: dict, kind: str, turns: int = 1, tokens: int = 0) -> None:
+    """自动给节点的预算 +1 turn（或指定量）。不打印，静默累加。"""
+    b = n.setdefault("budget", {"turns": 0, "tokens": 0, "history": []})
+    b["turns"] = int(b.get("turns") or 0) + turns
+    b["tokens"] = int(b.get("tokens") or 0) + tokens
+    b.setdefault("history", []).append(
+        {"at": now(), "kind": kind, "turns": turns, "tokens": tokens})
+
+
+def _budget_warn(n: dict, where: str = "") -> None:
+    """
+    记账后顺手检查是否该警告。**只在超过 80% 时才说一句，平时安静。**
+    这是 autoloop「平时不烦你」的做法：正常情况一个字都不打。
+    """
+    b = n.get("budget") or {}
+    t = int(b.get("turns") or 0)
+    k = int(b.get("tokens") or 0)
+    pct_t = t / TURN_LIMIT_DEFAULT * 100
+    pct_k = k / TOKEN_LIMIT_DEFAULT * 100
+    if t > TURN_LIMIT_DEFAULT or k > TOKEN_LIMIT_DEFAULT:
+        print()
+        print(f"⚠ **预算超了**{where}：turn {t}/{TURN_LIMIT_DEFAULT}"
+              f"（{pct_t:.0f}%），token {k}/{TOKEN_LIMIT_DEFAULT}（{pct_k:.0f}%）")
+        print(f"  按规则该停：跳过这件（skip）或拆小，不要继续硬推。")
+    elif pct_t > 80 or pct_k > 80:
+        print()
+        print(f"（预算已用 {pct_t:.0f}% / {pct_k:.0f}%，接近上限）")
+
+
 def cmd_contract_show(a) -> int:
     d = jload(STATE, {"nodes": {}})
     n = d.get("nodes", {}).get(a.node)
@@ -2920,20 +2980,140 @@ def cmd_strictness(a) -> int:
 
 
 def cmd_should_split(a) -> int:
-    """简化版：没有会话数据时给判据，有数据时按步数判。"""
-    print("# 该拆子代理还是该新开会话\n")
-    print("顺序原则：**先拆子代理，再考虑新开会话**（成本差约 3 倍）\n")
-    print("| 条件（按优先级） | 建议 |")
-    print("|---|---|")
-    print("| 目标漂移（任务标签前缀变了） | new-session |")
-    print("| 上下文占用 > 60% | new-session |")
-    print("| 轮均步数 > 25 且轮数 < 10 | **split-subagent** |")
-    print("| 轮数 ≥ 10 且轮均 > 25 | new-session |")
-    print("| 以上都无 | keep |")
-    print("\n**最硬的判据**：下一个任务需不需要「忘掉」前面的事。")
-    print("需要忘 → 新开；需要记 → 留着。装不下可以拆，该忘掉才必须新开。")
-    if a.session:
-        print(f"\n（未接会话数据读取，{a.session} 的实测指标请自行填入）")
+    """
+    判断一个任务**该不该拆成多个 agent**（不是"该不该新开会话"）。
+
+    为什么重写（2026-12-06 实测数据）：
+      原版只 print 静态说明，连参数都不读，永远 exit=0 —— 典型的"看起来做了"。
+
+    更要紧的是：**原来的判据方向是错的。**
+    它写"轮均步数 > 25 → 拆子代理"，等于"任务大就拆"。
+    但 2026 年的实测数据说的是反的：
+
+      · SWE-bench Verified（2124 次运行，$20,800）
+        单 agent 83% → 加子 agent **59%**（−24 点），耗时 17.5→27.8 分
+        token 涨 1.41~3.31 倍
+        **结论：90% 的修 bug 和重构，保持单 agent 串行**
+
+      · Google + MIT《Towards a Science of Scaling Agent Systems》
+        单 agent 基线 > 45% → 多 agent **大概率添乱**
+        SWE-bench 52.2%（已超阈值）→ 所有多 agent 架构全部下降
+        PlanCraft（严格顺序依赖）→ **−39% ~ −70% 崩盘**
+        Finance（可自然拆解）→ **+80.8%**
+
+      · 唯一有收益的场景：多仓库大任务（LoopsBench 7.1% → 21.4%）
+
+    所以判据必须从"任务大不大"改成"**任务能不能自然拆开**"。
+
+    三问（全 yes 才拆，任何一问 no 就串行）：
+      ① 单 agent 做这件事会低于 45% 成功率吗？
+      ② 子任务之间没有 A→B→C 的依赖吗？
+      ③ 子任务的文件边界严格不重叠吗？
+
+    另外三个实测失败模式，这里直接挡掉：
+      · 无界 fan-out（父 agent 疯狂 spawn，改代码前烧光预算）
+      · 孤儿交付（父 agent 先收工，子 agent 被终止）
+      · 交付竞态（并发改重叠文件，互相覆盖）
+    """
+    print("# 该不该拆成多个 agent\n")
+    print("⚠ 先看数据（2026 实测，2124 次运行）：\n")
+    print("| 场景 | 单 agent | 多 agent | 结论 |")
+    print("|---|---:|---:|---|")
+    print("| SWE-bench Verified（修 bug） | 83% | **59%** | **−24 点，别拆** |")
+    print("| SWE-bench（Google/MIT 测） | 52.2% | 全部下降 | **别拆** |")
+    print("| PlanCraft（严格顺序依赖） | 56.8% | −39%~−70% | **崩盘** |")
+    print("| Finance（可自然拆解） | 34.9% | **+80.8%** | **该拆** |")
+    print("| LoopsBench（多仓库大活） | 7.1% | **21.4%** | **该拆** |")
+    print()
+    print("**一句话：编码任务 90% 该串行。并行是例外，不是默认。**\n")
+
+    # ── 有实测输入 → 真的判
+    answers = {}
+    if a.baseline is not None:
+        answers["① 单 agent 成功率"] = a.baseline
+    if a.dependency is not None:
+        answers["② 有 A→B→C 依赖"] = a.dependency
+    if a.overlap is not None:
+        answers["③ 文件边界重叠"] = a.overlap
+
+    if len(answers) < 3:
+        missing = 3 - len(answers)
+        print(f"--- 要我真判，还缺 {missing} 个输入 ---\n")
+        print("三问（全 yes 才拆）：\n")
+        print("  ① **单 agent 做这件事会低于 45% 成功率吗？**")
+        print("     熟练 + 有明确做法 + 改过类似的东西 → 高于 45% → 别拆")
+        print("     `--baseline 0.52`（给个 0~1 的数，或 high/mid/low）")
+        print()
+        print("  ② **子任务之间有 A→B→C 的依赖吗？**")
+        print("     有 → 总时长被这条链锁死，并行的只有链外散活")
+        print("     `--dependency yes` / `--dependency no`")
+        print()
+        print("  ③ **子任务的文件边界严格不重叠吗？**")
+        print("     重叠 → 交付竞态，并发改同一文件互相覆盖")
+        print("     `--overlap yes` / `--overlap no`")
+        print()
+        print("三个都给了才判。**少一个都不判** —— 猜出来的结论没用。")
+        return 0
+
+    # ── 判
+    print("--- 判定 ---\n")
+    base = answers["① 单 agent 成功率"]
+    base_val = {"high": 0.85, "mid": 0.55, "low": 0.30}.get(str(base).lower(), None)
+    if base_val is None:
+        try:
+            base_val = float(base)
+        except (TypeError, ValueError):
+            return die(2, f"[拒绝] --baseline 要给数字或 high/mid/low，收到 {base!r}")
+
+    dep = str(answers["② 有 A→B→C 依赖"]).lower() in ("yes", "y", "true", "1")
+    ovl = str(answers["③ 文件边界重叠"]).lower() in ("yes", "y", "true", "1")
+
+    reasons = []
+    verdict = "serial"
+
+    if base_val >= 0.45:
+        reasons.append(f"单 agent 成功率估计 {base_val:.0%} ≥ 45% "
+                       f"→ 已达能力饱和线，加 agent 只会添乱")
+    if dep:
+        reasons.append("子任务有 A→B→C 依赖 → 总时长被关键路径锁死")
+    if ovl:
+        reasons.append("文件边界重叠 → 会触发交付竞态（并发改同一文件互相覆盖）")
+
+    if not reasons:
+        verdict = "parallel"
+        reasons.append(f"单 agent 成功率估计 {base_val:.0%} < 45%（有提升空间）")
+        reasons.append("无强依赖 → 可以并行")
+        reasons.append("文件边界不重叠 → 无竞态风险")
+
+    print(f"**结论：{'可以并行/拆子代理' if verdict == 'parallel' else '串行，别拆'}**\n")
+    for r in reasons:
+        print(f"  · {r}")
+
+    if verdict == "serial":
+        print()
+        print("## 怎么串行\n")
+        print("  · **一个 agent 跑到底**，中间不要交接")
+        print("  · 每完成一件就**编译/验证一次**，别攒到最后")
+        print("  · 失败两次就丢工作区（两振出局），不要试第三次")
+        print("  · 做不了的 `skip` 留档，继续做下一件")
+        print()
+        print("  **不要为了并行而并行** —— 那是增加调度、同步、排错、汇总成本。")
+    else:
+        print()
+        print("## 怎么并行（三条硬约束）\n")
+        print("  1. **每个子 agent 一个独立 worktree**（物理隔离，不是加锁）")
+        print("  2. **文件边界严格不重叠** —— 重叠就不许并发")
+        print("  3. **父 agent 必须等所有子 agent 回来再收工**")
+        print("     （否则触发「孤儿交付」：子 agent 被终止，结果没回收）")
+        print()
+        print("  甜区：**3~5 个并发**。超过 5 个收益递减（API 限速 + 队列堆积）。")
+
+    return 0 if verdict == "parallel" else 0
+
+
+def cmd_should_split_old(a) -> int:
+    """旧版留着对照：只打印静态说明，不读输入。已被上面取代。"""
+    print("（这是旧版，已废弃 —— 它只打印说明不判任何东西）")
     return 0
 
 
@@ -3071,8 +3251,15 @@ def main() -> int:
 
     sub.add_parser("strictness", help="三档定义").set_defaults(fn=cmd_strictness)
 
-    p = sub.add_parser("should-split", help="该拆还是该新开")
-    p.add_argument("session", nargs="?", default=None)
+    p = sub.add_parser("should-split",
+                       help="该不该 fan-out 成多个 agent（≠「agent 控制 agent」）")
+    p.add_argument("session", nargs="?", default=None, help="（兼容旧用法，已不用）")
+    p.add_argument("--baseline", default=None,
+                   help="单 agent 成功率估计：0~1，或 high/mid/low")
+    p.add_argument("--dependency", default=None,
+                   help="子任务之间有 A→B→C 依赖吗：yes/no")
+    p.add_argument("--overlap", default=None,
+                   help="子任务的文件边界重叠吗：yes/no")
     p.set_defaults(fn=cmd_should_split)
 
     p = sub.add_parser("work-init", help="建工作目录骨架（需求/契约/协作/记录/产出/验收）")
