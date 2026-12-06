@@ -217,6 +217,47 @@ def cmd_claim(a) -> int:
     if len(text) < 6:
         return die(2, "[拒绝] 结论太短，至少 6 字说清是什么")
 
+    # ⓪ 重复结论熔断
+    #
+    # 为什么必须拦（2026-12-07，读完 CrewAI 后发现的缺口）：
+    #   同一句结论可以反复登记，每次都算"有据" → **台账会虚增**。
+    #   执行方把同一条登记 3 次，看起来"有 3 条有据"，实际只有 1 条内容。
+    #   而 `claims` 输出是"有据 N 条"，这个数字是验收依据 —— 虚增等于伪造进度。
+    #
+    # 依据 CrewAI `agent_executor.py`：**重复调用熔断 5 次**（硬编码）。
+    # 我改成"同一结论文本的归一化 hash"比对，因为：
+    #   · 它按工具名+参数比，我这里没有工具调用，只有"结论文本"
+    #   · 归一化掉空白和标点，防止"改个空格就算新结论"
+    #
+    # 为什么是"拒绝"而不是"忽略":
+    #   忽略会让执行方以为登记成功了（它看到 OK，实际没进台账）→ 更糟。
+    #   拒绝能让它当场知道自己重复了。
+    def _norm(t: str) -> str:
+        """归一化：去所有空白 + 去常见中英文标点。"""
+        t = re.sub(r"\s+", "", t)
+        t = re.sub(r"[（）：:，,。.；;、·\-—_/\\()\[\]{}<>\"'“”‘’]", "", t)
+        return t.lower()
+
+    _nt = _norm(text)
+    _nh = hashlib.sha256(_nt.encode("utf-8")).hexdigest()[:16]
+    for _i, _c in enumerate(claims, 1):
+        # 老台账没有 text_norm_hash（加字段之前登记的）→ 现场算一次
+        _h = _c.get("text_norm_hash")
+        if not _h:
+            _h = hashlib.sha256(
+                _norm(_c.get("text") or "").encode("utf-8")).hexdigest()[:16]
+        if _h == _nh:
+            return die(2,
+                       f"[拒绝] 这条结论**已经登记过**（第 {_i} 条，{_c.get('at')}）。",
+                       f"       重复的结论：{text[:70]}",
+                       "",
+                       "       为什么拦：台账数字是验收依据。同一条登记 3 次，",
+                       "       `claims` 会显示「有据 3 条」，实际只有 1 条内容 —— 等于伪造进度。",
+                       "",
+                       "       如果你是想**补充证据**：加 --verify 换一条更精确的命令，",
+                       "       并在结论里写清这次比上次多证明了什么。",
+                       "       如果就是重复：不用再登记，它已经在台账里了。")
+
     # ① 推测必须显式标注，不许混成事实
     if any(s in text for s in SPECULATIVE_MARKERS):
         if not a.as_speculation:
@@ -368,6 +409,7 @@ def cmd_claim(a) -> int:
             # 把被拒的也记进 claims（带 rejected 标记），这样事后能查"当时看到了什么"
             claims.append({
                 "at": now(), "text": text, "kind": "rejected",
+                "text_norm_hash": _nh,          # 重复检测用（被拒的也要算，防反复重试）
                 "verify": a.verify, "expect": a.expect or "",
                 "exit": code,
                 "evidence_file": rej_file,
@@ -417,6 +459,7 @@ def cmd_claim(a) -> int:
 
     claims.append({
         "at": now(), "text": text, "kind": "fact",
+        "text_norm_hash": _nh,
         "verify": a.verify, "expect": a.expect or "",
         "exit": code,
         # 只存引用 + 指纹，**不存全文**

@@ -165,6 +165,7 @@ orchestrate.py owner <节点>
 | 机制 | 一句话 | 细节 |
 |---|---|---|
 | **证据完整落盘** | `claim` 的输出**不截断**写入 `03-记录/evidence/NNN.txt`，state 只存引用 + sha256。被拒的也落盘（`NNN-rejected.txt`）| [mechanisms.md](references/mechanisms.md) |
+| **重复结论熔断** | 同一句话登记两次 → `exit=2`。判据是归一化（去空白 + 去标点）后的 hash，所以「改个空格」「加句号」都算重复 | 同上 |
 | **预算超限收口** | 超限时 `dispatch-note` 返回 `exit=10`，要求**交回收单而不是报错**（抄 CrewAI `max_iter` 的做法，保住已有成果）| 同上 |
 
 ## 核心概念（19 条，按重要性）
