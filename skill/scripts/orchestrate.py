@@ -136,15 +136,55 @@ def looks_factual(text: str) -> bool:
 
 def run_cmd_and_capture(cmd: str, cwd: str | None = None,
                         timeout: int = 60) -> tuple[int, str]:
-    """跑一条命令，返回 (退出码, 合并输出)。只用于**只读**取证命令。"""
-    # 安全闸门：只允许只读命令。写操作一律拒绝。
-    DANGEROUS = ("rm ", "del ", "rmdir", "mv ", "git reset", "git checkout",
-                 "git push", "git clean", ">", ">>", "| tee", "format ",
-                 "Remove-Item", "Set-Content", "Out-File")
-    low = cmd.lower()
-    for d in DANGEROUS:
-        if d.strip() and d.strip().lower() in low:
-            return 9, f"[拒绝] 取证命令含可能写操作的片段：{d!r}。只接受只读命令。"
+    """
+    跑一条命令，返回 (退出码, 合并输出)。只用于**只读**取证命令。
+
+    ⚠️ 危险命令判定必须**按命令位置判**，不能全串子串匹配。
+    2026-12-06 实测：子串匹配把正常命令全拒了 ——
+      · `CalibrationManage` 里含 `ationManage`，子串恰好有 `rm ` → 误判
+      · `->stop()` 里的 `->` 含 `>` → 误判为重定向
+      · `CtrlForm.cpp --` 拼出 `rm `（...Fo`rm `.cpp）→ 误判（无解，见下）
+    所以改成：**只看命令的"动词位置"**（管道/分号/&& 之后的第一个词），
+    以及真正的重定向（不经引号包裹的 > 后跟文件）。
+    """
+    # 拆成多条子命令（| ; && || 换行），逐条看动词
+    parts = re.split(r"\||;|&&|\|\||\n", cmd)
+    WRITE_VERBS = {
+        "rm", "rmdir", "del", "erase", "mv", "move", "cp", "copy",
+        "touch", "mkdir", "md", "chmod", "chown", "ln",
+        "set-content", "add-content", "out-file", "clear-content",
+        "remove-item", "move-item", "copy-item", "new-item",
+        "rename-item", "set-item", "format",
+    }
+    GIT_WRITE = ("reset", "checkout", "push", "clean", "revert", "rm",
+                 "commit", "merge", "rebase", "stash", "restore")
+
+    for seg in parts:
+        seg = seg.strip()
+        if not seg:
+            continue
+        toks = seg.split()
+        if not toks:
+            continue
+        # 跳过 & 前缀（PowerShell 调用操作符）与变量赋值
+        i = 0
+        while i < len(toks) and (toks[i] in ("&",) or re.match(r"^\$\w+=", toks[i])):
+            i += 1
+        if i >= len(toks):
+            continue
+        verb = toks[i].strip("'\"").lower()
+        verb = os.path.basename(verb).replace(".exe", "")
+        if verb in WRITE_VERBS:
+            return 9, f"[拒绝] 疑似写操作命令：`{toks[i]}`。只接受只读命令。"
+        # git 子命令
+        if verb == "git" and i + 1 < len(toks):
+            sub = toks[i + 1].strip("'\"").lower()
+            if sub in GIT_WRITE:
+                return 9, f"[拒绝] `git {sub}` 不是只读操作。"
+
+    # 真正的重定向：> 或 >> 后面跟路径（排除 -> 和 >=）
+    for m in re.finditer(r"(?<![-=<>])>{1,2}\s*[\w./\\$]", cmd):
+        return 9, "[拒绝] 含输出重定向（> / >>）。只接受只读命令。"
 
     try:
         r = subprocess.run(cmd, shell=True, capture_output=True, text=True,
@@ -210,7 +250,20 @@ def cmd_claim(a) -> int:
         return die(9, out)
 
     matched = bool(a.expect) and (a.expect in out)
-    if a.expect and not matched:
+
+    # 「查无」的处理：`grep` 无匹配时退出码 1、输出为空，这是正常结果，不是失败。
+    # 2026-12-06 实测：`grep -c` 无匹配输出为空（不是 0），导致 --expect 永远不命中。
+    # 所以提供 --expect-none：断言「输出里不该出现某内容」（用来说「第三页没有 btn_db」）。
+    if a.expect_none:
+        if a.expect_none in out:
+            print(f"[拒绝] 断言「不该出现 {a.expect_none!r}」，但输出里出现了。")
+            for ln in out.splitlines()[:12]:
+                print(f"       {ln[:104]}")
+            return die(10, "")
+        matched = True
+        a.expect = f"(不含) {a.expect_none}"
+
+    if not matched and a.expect and not a.expect_none:
         print()
         print("[拒绝] 证据命令跑完了，但输出里没有期望的内容")
         print(f"       期望出现：{a.expect!r}")
@@ -229,24 +282,55 @@ def cmd_claim(a) -> int:
             print(f"       {ln[:110]}")
         return die(6, "")
 
-    # ── 附加校验：结论里的数字要和输出行数对得上
+    # ── 附加校验：结论里的"数量断言"要和输出行数对得上
     #
-    # 2026-12-06 自检发现的漏洞：说「只有一处调用」，
-    # 但 --expect 填了个"定义"所在的行，也能过 —— 闸门只验"命令跑过+期望出现"，
-    # 不验"期望是否真的支持结论"。
-    # 加这条：结论里出现「只有 N 处 / N 个」时，输出行数必须接近 N（±1 容忍注释/空行）。
-    num_m = re.search(r"(?:只有|仅有|一共|共)\s*(\d+)\s*(?:处|个|条|次)?", text)
+    # 2026-12-06 自检发现的漏洞（两次）：
+    #   第一次：说「只有一处调用」，但 --expect 填了个"定义"所在的行，也能过
+    #   第二次：修成"数字核对"后，只认阿拉伯数字，
+    #           而「只有**一处**」是中文数字 → 又漏了，输出 3 行照样通过
+    #
+    # 现在：中文数字也认，且"只有一处"这类**确定性数量断言**必须严格核对。
+    CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+              "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+    # 只认**能对应"命令输出行数"**的那个数字。
+    # 踩过的坑：说「全仓 3 处命中，其中调用点只有 1 处」是**正确口径**，
+    # 但贪婪匹配抓了最后一个「只 1 处」→ 误判成"说 1 实际 3"。
+    # 所以优先取「N 处命中 / 一共 N / 共 N」这种**总量**表述；没有才取「只有 N」。
+    claimed_n = None
+    total_m = re.search(r"(?:一共|共|全仓|总共)\s*(\d+|[一二两三四五六七八九十])\s*(?:处|个|条|次|行)?", text)
+    only_m = re.search(r"只有\s*(\d+|[一二两三四五六七八九十])\s*(?:处|个|条|次|行)?", text)
+
+    def _tonum(s: str):
+        return int(s) if s.isdigit() else CN_NUM.get(s)
+
+    # 有「共 N」就按总量核对（这是对输出行数的直接断言）
+    if total_m:
+        claimed_n = _tonum(total_m.group(1))
+    elif only_m and "其中" not in text and "另" not in text:
+        # 只说「只有 N」且没有口径说明 → 按它核对
+        claimed_n = _tonum(only_m.group(1))
+
     out_lines = [ln for ln in out.splitlines() if ln.strip()]
-    if num_m:
-        claimed_n = int(num_m.group(1))
+    if claimed_n is not None:
         actual_n = len(out_lines)
-        # 容忍：定义+声明+调用可能都命中，所以只拦"差得离谱"的
-        if actual_n > claimed_n + 1:
+        # 容忍 +1：grep 可能同时命中定义/声明
+        # 但**不允许少于** —— 说"3 处"却只有 2 行，肯定是命令范围不对
+        if actual_n > claimed_n + 1 or actual_n < claimed_n:
             print()
             print(f"[拒绝] 结论说「{claimed_n}」，但命令实际输出 {actual_n} 行。")
             print(f"       结论：{text[:70]}")
-            print("       这两件事对不上 —— 要么结论错，要么命令范围不对。")
-            print("       补法：收紧命令（如加 --include 限定），或改结论里的数字。")
+            print()
+            print("       这两种情况都算不合格：")
+            print(f"         · 输出行数（{actual_n}）远多于声称（{claimed_n}）→ 结论可能错")
+            print(f"         · 输出行数（{actual_n}）少于声称（{claimed_n}）→ 命令范围可能不够")
+            print()
+            print("       补法（三选一，都不能省）：")
+            print("         ① 改结论，把数字写成实际值")
+            print("         ② 收紧命令，只匹配你要断言的那一类")
+            print("         ③ 结论加限定语说清口径，例如")
+            print("            「全仓 3 处命中，其中**调用点只有 1 处**，另 2 处是定义/声明」")
+            print()
             print("       实际输出：")
             for ln in out_lines[:12]:
                 print(f"         {ln[:104]}")
@@ -257,7 +341,7 @@ def cmd_claim(a) -> int:
         "verify": a.verify, "expect": a.expect or "",
         "exit": code, "output": out[:4000],
         "output_lines": len(out_lines),
-        "claimed_n": int(num_m.group(1)) if num_m else None,
+        "claimed_n": claimed_n,
         "matched": matched, "cwd": a.cwd or "", "node": a.node,
     })
     jsave(STATE, d)
@@ -266,8 +350,8 @@ def cmd_claim(a) -> int:
     print(f"    结论：{text[:76]}")
     print(f"    命令：{a.verify[:76]}")
     print(f"    输出 {len(out_lines)} 行，命中 {a.expect!r}")
-    if num_m:
-        print(f"    数字核对：结论说 {num_m.group(1)}，输出 {len(out_lines)} 行（差 ≤1，通过）")
+    if claimed_n is not None:
+        print(f"    数量核对：结论说 {claimed_n}，输出 {len(out_lines)} 行（通过）")
     return 0
 
 
@@ -1169,22 +1253,111 @@ def cmd_contract_import(a) -> int:
                     done.append(m.group(1).strip())
         done_src = "正则猜测（建议改用 --done 显式指定）"
 
-    # ── 解析三档
-    def grab(*keys: str) -> list[dict]:
-        pat = "|".join(keys)
-        s = re.search(rf"(?:{pat})[^\n]*\n(.*?)(?=\n#{{1,3}}\s|\Z)", raw, re.S | re.I)
-        if not s:
-            return []
+    # ── 解析三档：既要列表，也要表格
+    #
+    # 2026-12-06 实测（两次踩坑）：
+    #   第一次：只认列表项 → 真实契约用表格写，抓出 S0/A0/I0，条款全丢
+    #   第二次：认了表格，但把「一行里多格」当成一条 → 串档，
+    #           严格档抓到了参考档的内容（因为整行被读成一条）
+    #
+    # 现在：表格行里**先判断这一行属于哪一档**，只收匹配的那一档。
+    # 判档依据：行内出现该档的关键字或符号。
+    TIER_KEYS = {
+        "strict":   ("严格执行", "🔴", "strict", "S ·"),
+        "advisory": ("参考执行", "🟡", "advisory", "A ·"),
+        "ignored":  ("忽视执行", "⚪", "ignored", "I ·"),
+    }
+
+    def _split_cells(line: str) -> list[str]:
+        """把 markdown 表格行拆成单元格，处理 `<br>` 分隔的多条。"""
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        cells = [c for c in cells if c and not re.match(r"^[-:\s]+$", c)]
         out = []
-        for ln in s.group(1).splitlines():
-            m = re.match(r"\s*[-*]\s+(.{4,})", ln)
-            if m:
-                out.append({"text": m.group(1).strip(), "why": ""})
+        for c in cells:
+            for piece in re.split(r"<br\s*/?>", c):
+                p = piece.strip()
+                if len(p) >= 4:
+                    out.append(p)
         return out
 
-    strict = grab("严格执行", "🔴", "strict")
-    advisory = grab("参考执行", "🟡", "advisory")
-    ignored = grab("忽视执行", "⚪", "ignored")
+    def parse_tiers() -> dict:
+        result = {"strict": [], "advisory": [], "ignored": []}
+
+        # ① 先按「小节」解析：小节标题里含档位关键字 → 该小节下的列表/表格都归这档
+        for tier, keys in TIER_KEYS.items():
+            pat = "|".join(re.escape(k) for k in keys)
+            for sec in re.finditer(
+                    rf"^#{{1,4}}[^\n]*(?:{pat})[^\n]*\n(.*?)(?=^#{{1,4}}\s|\Z)",
+                    raw, re.S | re.M):
+                for ln in sec.group(1).splitlines():
+                    st = ln.strip()
+                    if st.startswith("|"):
+                        if re.match(r"^\|[\s:|-]+\|?$", st):
+                            continue
+                        for c in _split_cells(st):
+                            result[tier].append({"text": c, "why": ""})
+                    else:
+                        m = re.match(r"^[-*]\s+(.{4,})", st)
+                        if m:
+                            result[tier].append({"text": m.group(1).strip(), "why": ""})
+
+        # ② 再扫全文表格：每行按「行内出现哪档关键字」归档
+        for ln in raw.splitlines():
+            st = ln.strip()
+            if not st.startswith("|") or re.match(r"^\|[\s:|-]+\|?$", st):
+                continue
+            hit = None
+            for tier, keys in TIER_KEYS.items():
+                if any(k in st for k in keys):
+                    hit = tier
+                    break
+            if not hit:
+                continue
+            cells = _split_cells(st)
+            # 去掉那个只写着档位名的单元格
+            for c in cells:
+                if any(k in c for k in TIER_KEYS[hit]) and len(c) < 12:
+                    continue
+                if c not in [x["text"] for x in result[hit]]:
+                    result[hit].append({"text": c, "why": ""})
+
+        # 去重 + 去掉"档位标题/说明"这类非条款行
+        NOISE = re.compile(
+            r"^\s*(?:[🔴🟡⚪]\s*)?\**(严格执行|参考执行|忽视执行)\**"
+            r"(?:（\d+\s*条）)?\s*$"
+            r"|^违反后果$|^可否协商$|^判据$|^违反.{0,6}的?后果"
+            r"|^\**不算违反\**$|^\**本轮不合格\**$|^\**允许，但要交"
+            r"|^可违反，但要交"
+            r"|违反「参考执行」|条，缺一条按"
+            r"|^\**🟡条款要有商讨对象\**$"
+            r"|^单 agent 找不到|^这就要求先有子代理"
+            r"|^\**单 agent\**|^advisory 会退化成", re.I)
+        # 只保留"看起来是条款"的行：含约束词、动作词、或明确的名词短语
+        CLAUSE_HINT = re.compile(
+            r"不许|不得|严禁|必须|应当|优先|禁止|不许|要求|"
+            r"给.*证据|给.*行号|覆盖|交代|说明|写清|"
+            r"不改|不碰|不动|保留|跳过|留|"
+            r"模板|顺序|复用|落|"
+            r"遗留|下一轮|范围|"
+            r"^[`\w].{6,}")
+        for t in result:
+            seen, uniq = set(), []
+            for it in result[t]:
+                txt = it["text"]
+                if NOISE.search(txt):
+                    continue
+                k = txt[:60]
+                if k in seen:
+                    continue
+                seen.add(k)
+                uniq.append(it)
+            result[t] = uniq
+        return result
+
+    tiers = parse_tiers()
+    strict = tiers["strict"]
+    advisory = tiers["advisory"]
+    ignored = tiers["ignored"]
 
     d = jload(STATE, {"nodes": {}})
     n = _node(d, a.node)
@@ -1634,6 +1807,9 @@ def main() -> int:
     p.add_argument("--text", required=True, help="结论，一句话")
     p.add_argument("--verify", default=None, help="可复现的**只读**命令")
     p.add_argument("--expect", default=None, help="命令输出里必须出现的片段")
+    p.add_argument("--expect-none", dest="expect_none", default=None,
+                   help="断言输出里**不该出现**某内容（用于「查无」类结论，如"
+                        "「第三页没有 btn_db」）")
     p.add_argument("--cwd", default=None, help="命令在哪个目录跑")
     p.add_argument("--as-speculation", dest="as_speculation", action="store_true",
                    help="明确标成推测（含'可能/大概'等词时必需）")
