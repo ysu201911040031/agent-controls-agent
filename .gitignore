@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# 工具运行时产物（含本机路径，不该提交）
+workflow_ops.json
+dispatch_guard.json
+trust.json
+contracts/
+_scrub-audit*.json
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
