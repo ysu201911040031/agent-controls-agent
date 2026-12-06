@@ -24,13 +24,35 @@ $PY $S work-init my-task
 
 ---
 
-## 你只需要记三条命令
+## 你只需要记四条命令
 
 ```bash
 $PY $S doctor                        # 开工前自检
 $PY $S strictness                    # 看三档怎么分
-$PY $S work-check my-task            # 收工前查完整性（缺项会拒）
+$PY $S work-check my-task --strict   # 收工前查（缺项或有未举证结论都拒）
+$PY $S claims my-task                # 看哪些结论有据、哪些是推测
 ```
+
+## 一条结论怎么登记
+
+```bash
+$PY $S claim my-task \
+  --text   "calibrationDeal 全仓只有一处调用" \
+  --verify "git -C <repo> grep -n calibrationDeal -- '*.cpp' '*.h'" \
+  --expect "CommunicateCtrlForm.cpp:2496"
+```
+
+**它真的会去跑那条命令。** 跑不出 `--expect` 的内容 → 拒绝登记。
+
+| 情况 | 结果 |
+|---|---|
+| 事实性断言（含"全仓/只有/都/唯一"等词）但没 `--verify` | **exit=4** |
+| 含"可能/大概"但没标 `--as-speculation` | **exit=3** |
+| 命令跑了但输出里没 `--expect` | **exit=5** |
+| 结论说"只有 1 处"但输出 3 行 | **exit=7** |
+| 取证命令里含 `rm` / 重定向 | **exit=9** |
+
+**推测就老实标推测**，别混成事实 —— 推测只能当参考，不能拿去下判断。
 
 ---
 
@@ -145,8 +167,11 @@ $PY $S strictness                    # 三档定义
 $PY $S trust-tables                  # 惩罚/加分/等级表
 $PY $S trust <agent>                 # 某 agent 的分数与历史
 $PY $S contract-show <node>          # 看契约全文
+$PY $S contract-import <node> --from <契约文件>   # 导入已有契约
 $PY $S work-init <node>              # 建工作目录
-$PY $S work-check <node>             # 查目录完整性
+$PY $S work-check <node> --strict    # 查目录 + 查举证
+$PY $S claim <node> --text ... --verify ... --expect ...  # 登记结论
+$PY $S claims <node>                 # 结论台账
 $PY $S review-paths <repo> --expect "<白名单>"   # 查越界
 $PY $S should-split                  # 该拆子代理还是新开会话
 ```

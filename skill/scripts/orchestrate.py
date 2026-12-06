@@ -104,6 +104,202 @@ WORKROOT = "work"
 # 结果模板自己就满足条件 → 空目录被判成"已填满"，闸门形同虚设。
 TEMPLATE_MARK = "<!-- TEMPLATE: 未填 -->"
 
+# ────────────────────────────────────────────── 举证闸门（claim）
+#
+# 用户 2026-12-06："需不需要给管理 agent 加一个监管 agent 负责核实状态，防止幻觉"
+#
+# 结论：不加监管 agent，加**举证义务**。理由：
+#   ① 监管 agent 的输出「我核实了，没问题」本身又是断言 → 无限倒退
+#   ② 真正防幻觉的不是"谁来看"，是"能不能复现"
+#   ③ 已有 review-paths / work-check / trust 都是机器判定，不需要人
+#
+# 所以做成闸门：登记一条结论时**真的去跑那条命令**，
+# 跑不出对应输出就拒绝登记 —— 这不是"要求举证"，是"没证据进不来"。
+
+# 结论里出现这些词，就属于「事实性断言」，必须有可复现依据
+FACTUAL_MARKERS = (
+    "全仓", "只有", "唯一", "没有", "不存在", "调用", "一致", "包含",
+    "已确认", "已验证", "已核实", "事实", "实际", "确实", "必然",
+    "所有", "任何", "一个都", "均", "都",
+)
+
+# 这些词出现 → 说明是推测，不算事实断言，可以不附证据，但必须标 [推测]
+SPECULATIVE_MARKERS = ("我推测", "可能", "大概", "估计", "推测", "不确定")
+
+
+def looks_factual(text: str) -> bool:
+    """判断一句话是不是事实性断言（需要有依据）。"""
+    if any(s in text for s in SPECULATIVE_MARKERS):
+        return False
+    return any(f in text for f in FACTUAL_MARKERS)
+
+
+def run_cmd_and_capture(cmd: str, cwd: str | None = None,
+                        timeout: int = 60) -> tuple[int, str]:
+    """跑一条命令，返回 (退出码, 合并输出)。只用于**只读**取证命令。"""
+    # 安全闸门：只允许只读命令。写操作一律拒绝。
+    DANGEROUS = ("rm ", "del ", "rmdir", "mv ", "git reset", "git checkout",
+                 "git push", "git clean", ">", ">>", "| tee", "format ",
+                 "Remove-Item", "Set-Content", "Out-File")
+    low = cmd.lower()
+    for d in DANGEROUS:
+        if d.strip() and d.strip().lower() in low:
+            return 9, f"[拒绝] 取证命令含可能写操作的片段：{d!r}。只接受只读命令。"
+
+    try:
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace",
+                           cwd=cwd, timeout=timeout)
+        out = (r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")
+        return r.returncode, out
+    except subprocess.TimeoutExpired:
+        return 8, f"[超时] 命令 {timeout}s 未返回"
+    except Exception as e:  # noqa: BLE001
+        return 7, f"[执行失败] {type(e).__name__}: {e}"
+
+
+def cmd_claim(a) -> int:
+    """
+    登记一条结论，必须当场跑证据命令并匹配成功。
+
+    用法：
+      claim <node> --text "calibrationDeal 全仓只有一处调用" \
+                   --verify "git -C <repo> grep -n calibrationDeal -- '*.cpp' '*.h'" \
+                   --expect "CommunicateCtrlForm.cpp:2496"
+    """
+    d = jload(STATE, {"nodes": {}})
+    n = _node(d, a.node)
+    claims = n.setdefault("claims", [])
+
+    text = (a.text or "").strip()
+    if len(text) < 6:
+        return die(2, "[拒绝] 结论太短，至少 6 字说清是什么")
+
+    # ① 推测必须显式标注，不许混成事实
+    if any(s in text for s in SPECULATIVE_MARKERS):
+        if not a.as_speculation:
+            return die(3,
+                       "[拒绝] 这条含推测词（可能/大概/推测…），但不是事实断言。",
+                       "       要么拿出证据（--verify），要么加 --as-speculation 明确标成推测。",
+                       "       推测不该被当成结论用。")
+
+    # ② 事实断言必须有可复现命令
+    need = looks_factual(text)
+    if need and not a.verify:
+        return die(4,
+                   "[拒绝] 这是事实性断言，必须附可复现命令（--verify）。",
+                   f"       结论：{text[:60]}",
+                   "       命中事实词：" +
+                   ", ".join(f for f in FACTUAL_MARKERS if f in text)[:60],
+                   "       例：--verify \"git grep -n <符号> -- '*.cpp'\" --expect \"<必须出现的片段>\"")
+
+    if not a.verify:
+        # 既不是事实又不是推测 → 允许登记为「无需取证的陈述」
+        claims.append({"at": now(), "text": text, "kind": "statement",
+                       "verify": "", "expect": "", "exit": None,
+                       "output": "", "matched": True, "node": a.node})
+        jsave(STATE, d)
+        print("OK  已登记（普通陈述，无需取证）")
+        print(f"    {text[:70]}")
+        return 0
+
+    # ③ 真的跑一遍
+    print(f"取证中：{a.verify}")
+    code, out = run_cmd_and_capture(a.verify, a.cwd)
+    if code == 9:
+        return die(9, out)
+
+    matched = bool(a.expect) and (a.expect in out)
+    if a.expect and not matched:
+        print()
+        print("[拒绝] 证据命令跑完了，但输出里没有期望的内容")
+        print(f"       期望出现：{a.expect!r}")
+        print(f"       退出码：{code}   输出长度：{len(out)}")
+        print("       实际输出（前 25 行）：")
+        for ln in out.splitlines()[:25]:
+            print(f"         {ln[:110]}")
+        print()
+        print("       这不是格式问题：**命令没说清这件事**。")
+        print("       两种可能：① 结论错了 ② 命令/期望写得不对。都改清楚再来。")
+        return die(5, "")
+
+    if code != 0 and not a.allow_nonzero:
+        print(f"[拒绝] 命令退出码 {code}（非 0）。确属正常请加 --allow-nonzero")
+        for ln in out.splitlines()[:10]:
+            print(f"       {ln[:110]}")
+        return die(6, "")
+
+    # ── 附加校验：结论里的数字要和输出行数对得上
+    #
+    # 2026-12-06 自检发现的漏洞：说「只有一处调用」，
+    # 但 --expect 填了个"定义"所在的行，也能过 —— 闸门只验"命令跑过+期望出现"，
+    # 不验"期望是否真的支持结论"。
+    # 加这条：结论里出现「只有 N 处 / N 个」时，输出行数必须接近 N（±1 容忍注释/空行）。
+    num_m = re.search(r"(?:只有|仅有|一共|共)\s*(\d+)\s*(?:处|个|条|次)?", text)
+    out_lines = [ln for ln in out.splitlines() if ln.strip()]
+    if num_m:
+        claimed_n = int(num_m.group(1))
+        actual_n = len(out_lines)
+        # 容忍：定义+声明+调用可能都命中，所以只拦"差得离谱"的
+        if actual_n > claimed_n + 1:
+            print()
+            print(f"[拒绝] 结论说「{claimed_n}」，但命令实际输出 {actual_n} 行。")
+            print(f"       结论：{text[:70]}")
+            print("       这两件事对不上 —— 要么结论错，要么命令范围不对。")
+            print("       补法：收紧命令（如加 --include 限定），或改结论里的数字。")
+            print("       实际输出：")
+            for ln in out_lines[:12]:
+                print(f"         {ln[:104]}")
+            return die(7, "")
+
+    claims.append({
+        "at": now(), "text": text, "kind": "fact",
+        "verify": a.verify, "expect": a.expect or "",
+        "exit": code, "output": out[:4000],
+        "output_lines": len(out_lines),
+        "claimed_n": int(num_m.group(1)) if num_m else None,
+        "matched": matched, "cwd": a.cwd or "", "node": a.node,
+    })
+    jsave(STATE, d)
+
+    print(f"OK  已登记并验证通过")
+    print(f"    结论：{text[:76]}")
+    print(f"    命令：{a.verify[:76]}")
+    print(f"    输出 {len(out_lines)} 行，命中 {a.expect!r}")
+    if num_m:
+        print(f"    数字核对：结论说 {num_m.group(1)}，输出 {len(out_lines)} 行（差 ≤1，通过）")
+    return 0
+
+
+def cmd_claims(a) -> int:
+    """列出某节点的所有结论，标明哪些有据、哪些是推测。"""
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+    claims = n.get("claims") or []
+    if not claims:
+        print(f"（{a.node} 还没有登记任何结论）")
+        return 0
+
+    facts = [c for c in claims if c["kind"] == "fact"]
+    specs = [c for c in claims if c["kind"] != "fact"]
+    print(f"# {a.node} 的结论台账\n")
+    print(f"有据（跑过命令且命中）：{len(facts)} 条")
+    print(f"无据（推测/普通陈述）：{len(specs)} 条\n")
+
+    print("## 有据")
+    for i, c in enumerate(facts, 1):
+        print(f"\n{i}. {c['text'][:80]}")
+        print(f"   命令 {c['verify'][:90]}")
+        print(f"   {'✓ 命中' if c['matched'] else '✗ 未命中'} 「{c['expect']}」"
+              f"　输出 {c.get('output_lines','?')} 行　退出码 {c['exit']}")
+    if specs:
+        print("\n## 无据（只能当参考，不能当结论用）")
+        for i, c in enumerate(specs, 1):
+            print(f"{i}. [{c['kind']}] {c['text'][:80]}")
+    return 0
+
 # ────────────────────────────────────────────── 条款三档
 STRICTNESS = {
     "strict": {
@@ -302,11 +498,18 @@ def _tpl_brief(node: str) -> str:
 
 def _tpl_contract(node: str, n: dict) -> str:
     c = n.get("clauses") or {}
+    # 判「已填」：必须有路径和判据。只有标题没有内容是模板。
     filled = bool(n.get("allowed_paths") and n.get("done_when"))
+    state = n.get("state")
+    if not state:
+        # 踩过的坑：第一版直接渲染成「状态：None」，生成一份看起来像契约的废文件，
+        # 而真实状态在 state.json 里可能是 active —— 两处不一致，误导下一个接手的人。
+        # 现在：没有状态就明确写「**无契约状态**」，不能装作有。
+        state = "**无契约状态**（state.json 里没有这个节点）"
     L = [f"# 契约 · {node}", ""]
     if not filled:
         L.append(TEMPLATE_MARK)
-    L += [f"- 状态：**{n.get('state')}**",
+    L += [f"- 状态：**{state}**",
           f"- 起草人：{n.get('author') or '(未填)'}",
           f"- 批准：{n.get('confirmed_at') or '**未批准**'}", "",
           "## 可改路径（越界即不合格）", ""]
@@ -513,13 +716,46 @@ def ensure_workdir(node: str, base: Path | None = None, quiet: bool = False) -> 
 def cmd_work_init(a) -> int:
     root = ensure_workdir(a.node, Path(a.base) if a.base else None, quiet=True)
     print(f"OK  工作目录：{root}\n")
-    print(f"{'目录':12} {'谁写':16} 放什么")
-    print("-" * 78)
+
+    filled = 0
+    empty = []
     for name, spec in WORKDIRS.items():
-        mark = "✓" if (root / name).is_dir() else "✗"
-        print(f"{mark} {name:10} {spec['谁写']:16} {spec['放什么']}")
-    print("\n各目录的详细要求见其 README.md")
-    print("下一件事：先在 00-需求/BRIEF.md 写需求，再让执行方起草 01-契约/CONTRACT.md")
+        sub = root / name
+        ok = False
+        if sub.is_dir():
+            for f in sub.iterdir():
+                if f.is_file() and f.name != "README.md":
+                    try:
+                        if TEMPLATE_MARK not in f.read_text(encoding="utf-8",
+                                                            errors="replace"):
+                            ok = True
+                            break
+                    except OSError:
+                        continue
+        if ok:
+            filled += 1
+        else:
+            empty.append(name)
+
+    print(f"{'目录':12} {'谁写':16} 状态")
+    print("-" * 72)
+    for name, spec in WORKDIRS.items():
+        mark = "✓ 有内容" if name not in empty else "模板"
+        print(f"{name:10} {spec['谁写']:16} {mark}")
+
+    if empty:
+        print()
+        print(f"⚠ 六个目录已建，但 {len(empty)} 项**只是空模板**（带 TEMPLATE 标记）。")
+        print("  建目录 ≠ 完成工作。必须填实质内容，work-check 才会放行。")
+        print()
+        print("  下一步（按顺序）：")
+        print("    1. 填 00-需求/BRIEF.md —— 用户要什么、边界在哪")
+        print("    2. 起草或导入契约 → 01-契约/CONTRACT.md")
+        print("       已有人写好契约时：contract-import <node> --from <契约文件>")
+        print("    3. 用户批准：contract-active <node> --by-user")
+        print("    4. 才动手")
+    else:
+        print("\n✓ 六个目录都有实质内容")
     return 0
 
 
@@ -573,11 +809,70 @@ def cmd_work_check(a) -> int:
         print("\n判定：**这一轮还不算完成。**")
         print("补法：写实质内容；或确不适用时在该目录放 SKIP.md 写明为什么跳过。")
         return 4
+
+    # ── 举证闸门：有事实断言但没登记证据 → 不许收工
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node) or {}
+    claims = n.get("claims") or []
+    facts = [c for c in claims if c.get("kind") == "fact" and c.get("matched")]
+    no_ev = [c for c in claims if c.get("kind") != "fact"]
+
+    print(f"\n结论台账：有据 {len(facts)} 条｜无据 {len(no_ev)} 条")
+    if no_ev:
+        print("\n⚠ 以下结论**没有可复现依据**，只能当参考，不能当结论用：")
+        for i, c in enumerate(no_ev[:8], 1):
+            print(f"  {i}. {c['text'][:74]}")
+        print("\n  要用它们下判断，先补证据：")
+        print('    claim <node> --text "<结论>" --verify "<命令>" --expect "<必须出现的片段>"')
+        if a.strict:
+            print("\n  --strict：有未举证结论 → 不许收工。")
+            return 5
+
     print("✓ 六项齐全，可以收工。")
     return 0
 
 
 # ══════════════════════════════════════════════ doctor
+def probe_port(port: int, host: str = "127.0.0.1",
+               tries: int = 3, wait: float = 2.0) -> tuple[bool, str]:
+    """
+    探测端口是否**有服务在听**，带重试。
+
+    为什么必须重试：2026-12-06 实测 —— 派单前检查正好碰上端口还没起来，
+    判「不可用」后整轮卡死。等几秒再测就好了。
+
+    注意区分两种失败：
+      ① ConnectionRefused → 没有服务在听（确定性结论，可以立即返回）
+      ② Timeout           → 可能被防火墙挂起，也可能是没在听
+                             （Windows 上两者都可能表现为 timeout，所以仍要重试）
+    """
+    import socket
+    import time as _t
+    last = ""
+    refused = False
+    for i in range(1, tries + 1):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(1.5)
+        try:
+            s.connect((host, port))
+            s.close()
+            return True, f"{host}:{port} 可达（第 {i} 次探测）"
+        except ConnectionRefusedError:
+            refused = True
+            last = "ConnectionRefused（没有服务在听）"
+            s.close()
+            break                      # 拒绝是确定结论，不必再等
+        except OSError as e:
+            last = f"{type(e).__name__}: {e}"
+            s.close()
+        if i < tries:
+            _t.sleep(wait)
+    if refused:
+        return False, f"{host}:{port} 没有服务在听（ConnectionRefused）"
+    return False, (f"{host}:{port} 探测 {tries} 次均超时（{last}）"
+                   f" —— 可能没起来，也可能被防火墙挂起")
+
+
 def cmd_doctor(a) -> int:
     print(f"# 前置检查 · agent-delegation-contract v{VERSION}\n")
     errs = 0
@@ -609,8 +904,26 @@ def cmd_doctor(a) -> int:
     except FileNotFoundError:
         print("✗ 未装 git"); errs += 1
 
-    print(f"\n结论：{'全部通过，可以开工' if not errs else f'{errs} 项有问题，先修'}")
-    return 0 if not errs else 4
+    # [5] 桥接端口（可跳）
+    port_ok = None
+    if a and getattr(a, "port", None):
+        print("[5] 桥接端口探测", end="  ")
+        ok, msg = probe_port(int(a.port))
+        port_ok = ok
+        # 踩过的坑：第一版不管结果都打印 ✓，与后面的文字矛盾。
+        print(("✓ " if ok else "✗ ") + msg)
+        if not ok:
+            print("      → 桥接没起来时先启动它，再派单。")
+            print("        本项**不算硬错误**（不启动桥也能做只读分析），")
+            print("        但**派单会失败**，别在这上面浪费轮次。")
+    else:
+        print("[5] 桥接端口  — 未指定 --port，跳过")
+
+    hard = errs
+    print(f"\n结论：{'全部通过，可以开工' if not hard else f'{hard} 项有问题，先修'}")
+    if port_ok is False:
+        print("      注意：桥接端口不通 → 只读分析可以做，派单做不了。")
+    return 0 if not hard else 4
 
 
 # ══════════════════════════════════════════════ 契约
@@ -785,6 +1098,164 @@ def cmd_contract_active(a) -> int:
     jsave(STATE, d)
     print(f"OK  {a.node}: {cur} → **active**（用户 {n['confirmed_by']} 于 {n['confirmed_at']} 批准）")
     return 0
+
+
+def cmd_contract_import(a) -> int:
+    """
+    从已有契约文件导入，而不是重新起草。
+
+    用户 2026-12-06：『契约已经生成，在 docs/CONTRACT-XXX.md』
+    —— 既然契约已经存在，执行方就不该再写一份，而应：
+      ① 从这份文件解析出 allowed_paths / done_when / 三档条款
+      ② 写进 state.json
+      ③ 据此生成 00-需求/BRIEF.md 和 01-契约/CONTRACT.md
+
+    解析支持 markdown 里常见的几种写法：
+      - 反引号包裹的路径：`src/a.cpp`
+      - 列表项：- `路径`
+      - 「可改路径」/「允许改」小节下的条目
+    """
+    src = Path(a.src)
+    if not src.exists():
+        return die(3, f"[拒绝] 契约文件不存在：{src}")
+
+    raw = src.read_text(encoding="utf-8-sig", errors="replace")
+
+    # ── 路径：优先用 --paths 显式给（**推荐**），否则才用正则猜
+    #
+    # 2026-12-06 实测：单纯用正则从 markdown 里抽路径，抽出来的是
+    # `.cpp/.h/.ui/.qss` 这种「不许改」的否定式列举 —— 完全相反。
+    # 教训：能让人明确说的，就不要猜。
+    if getattr(a, "paths", None):
+        paths = _list_arg(a.paths, ",")
+        path_src = "--paths 显式指定"
+    else:
+        paths = []
+        sec = re.search(
+            r"(?:可改路径|允许改|可写路径|allowed_paths|白名单)[^\n]*\n(.*?)(?:\n#{1,3}\s|\Z)",
+            raw, re.S | re.I)
+        scope = sec.group(1) if sec else ""
+        neg = ("不许", "禁止", "不能", "严禁", "不得", "不要")
+        for ln in scope.splitlines():
+            if not ln.strip().startswith(("-", "*")):
+                continue
+            # 跳过否定语境的行
+            if any(w in ln for w in neg):
+                continue
+            for tok in re.findall(r"`([^`]+)`", ln):
+                t = tok.strip()
+                # 排除扩展名罗列（含 / 且没有真实目录层级）
+                if re.fullmatch(r"(\.\w+)(/\.\w+)+", t):
+                    continue
+                if re.search(r"\.(cpp|h|hpp|c|cc|ui|qss|py|md|json|txt|pro|pri|qrc)$",
+                             t, re.I) or t.endswith("/"):
+                    if t not in paths:
+                        paths.append(t)
+        path_src = "正则猜测（建议改用 --paths 显式指定）"
+
+    # ── 完成判据：同样优先 --done
+    if getattr(a, "done", None):
+        done = _list_arg(a.done)
+        done_src = "--done 显式指定"
+    else:
+        done = []
+        dsec = re.search(
+            r"(?:完成判据|验收标准|怎么算完成|done_when|判据)[^\n]*\n(.*?)(?:\n#{1,3}\s|\Z)",
+            raw, re.S | re.I)
+        if dsec:
+            for ln in dsec.group(1).splitlines():
+                m = re.match(r"\s*(?:\d+[.、)]|[-*])\s+(.{8,})", ln)
+                if m:
+                    done.append(m.group(1).strip())
+        done_src = "正则猜测（建议改用 --done 显式指定）"
+
+    # ── 解析三档
+    def grab(*keys: str) -> list[dict]:
+        pat = "|".join(keys)
+        s = re.search(rf"(?:{pat})[^\n]*\n(.*?)(?=\n#{{1,3}}\s|\Z)", raw, re.S | re.I)
+        if not s:
+            return []
+        out = []
+        for ln in s.group(1).splitlines():
+            m = re.match(r"\s*[-*]\s+(.{4,})", ln)
+            if m:
+                out.append({"text": m.group(1).strip(), "why": ""})
+        return out
+
+    strict = grab("严格执行", "🔴", "strict")
+    advisory = grab("参考执行", "🟡", "advisory")
+    ignored = grab("忽视执行", "⚪", "ignored")
+
+    d = jload(STATE, {"nodes": {}})
+    n = _node(d, a.node)
+    if n.get("state") == "active" and not a.force:
+        return die(2, f"[拒绝] {a.node} 已 active。要覆盖加 --force")
+
+    n.update({
+        "allowed_paths": paths[:40],
+        "done_when": done[:20],
+        "clauses": {"strict": strict, "advisory": advisory, "ignored": ignored},
+        "rationale": (f"从既有契约导入：{src.name}\n"
+                      f"（不是本轮重新起草 —— 契约已由用户指定）"),
+        "risks": a.risks or "（导入契约，风险见原文件）",
+        "assumptions": _list_arg(a.assume),
+        "out_of_scope": [],
+        "author": f"imported(from {src.name})",
+        "imported_from": str(src),
+        "drafted_at": now(),
+        "state": "draft",
+        "confirmed_at": None,
+        "confirmed_by": None,
+    })
+    jsave(STATE, d)
+
+    root = ensure_workdir(a.node, Path(a.base) if getattr(a, "base", None) else None,
+                          quiet=True)
+    (root / "01-契约" / "CONTRACT.md").write_text(
+        _tpl_contract(a.node, n), encoding="utf-8", newline="\n")
+
+    # 顺手生成 00-需求/BRIEF.md 的骨架（从契约反推，仍需人补用户原话）
+    brief = root / "00-需求" / "BRIEF.md"
+    cur = brief.read_text(encoding="utf-8", errors="replace") if brief.exists() else ""
+    if TEMPLATE_MARK in cur or not cur.strip():
+        lines = [
+            "# 需求说明 · " + a.node, "",
+            f"> 本文件由 `contract-import` 从既有契约反推生成。",
+            f"> **必须人工补：「用户原话」和「边界」两段** —— 契约里没有这两样。",
+            f"> 来源：`{src}`", "",
+            "## 用户原话（不加工）", "",
+            "> （**待补**：用户是怎么说的，原样贴）", "",
+            "## 我的解读（从契约导出）", "",
+            f"契约声明的可改路径 {len(paths)} 条：", "",
+        ]
+        for p in paths[:15]:
+            lines.append(f"- `{p}`")
+        lines += ["", f"完成判据 {len(done)} 条：", ""]
+        for i, x in enumerate(done[:12], 1):
+            lines.append(f"{i}. {x}")
+        lines += ["", "## 用户已明确的边界", "",
+                  "| # | 用户答 | 对任务的约束 |", "|---|---|---|",
+                  "| 1 | （**待补**） | |", ""]
+        brief.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+    print(f"OK  已从既有契约导入 [{a.node}]")
+    print(f"    来源 {src}")
+    print(f"    可改路径 {len(paths)} 条（{path_src}）")
+    print(f"    完成判据 {len(done)} 条（{done_src}）")
+    print(f"    条款 S{len(strict)} / A{len(advisory)} / I{len(ignored)}")
+    if "正则猜测" in path_src or "正则猜测" in done_src:
+        print()
+        print("    ⚠ 有项目是靠正则猜的，**猜错的风险很高**。")
+        print("      2026-12-06 实测：正则把「不许改 .cpp/.h/.ui」抽成了可改路径。")
+        print("      请核对下面的清单，不对就加 --paths / --done 重跑：")
+        for p in paths[:12]:
+            print(f"        path: {p}")
+        for i, x in enumerate(done[:8], 1):
+            print(f"        done{i}: {x[:60]}")
+    print(f"    已生成 {root / '01-契约' / 'CONTRACT.md'}")
+    print(f"    已生成 {root / '00-需求' / 'BRIEF.md'}（**待补用户原话**）")
+    print("\n下一步：填完 BRIEF 的「用户原话」→ 用户 contract-active 批准")
+    return 0 if (paths and done) else 4
 
 
 def cmd_contract_show(a) -> int:
@@ -1053,7 +1524,10 @@ def main() -> int:
     ap.add_argument("--version", action="version", version=VERSION)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("doctor", help="前置检查").set_defaults(fn=cmd_doctor)
+    p = sub.add_parser("doctor", help="前置检查")
+    p.add_argument("--port", default=None,
+                   help="额外探测这个端口（如桥接的 54200），带 3 次重试")
+    p.set_defaults(fn=cmd_doctor)
 
     p = sub.add_parser("contract-draft", help="起草契约（执行方用）")
     p.add_argument("node")
@@ -1087,6 +1561,21 @@ def main() -> int:
     p = sub.add_parser("contract-show", help="看契约")
     p.add_argument("node")
     p.set_defaults(fn=cmd_contract_show)
+
+    p = sub.add_parser("contract-import",
+                       help="从已有契约文件导入（不重新起草）")
+    p.add_argument("node")
+    p.add_argument("--from", dest="src", required=True,
+                   help="已有的契约文件路径（md）")
+    p.add_argument("--paths", default=None,
+                   help="**推荐**：显式指定可改路径（逗号分隔）。不给才用正则猜")
+    p.add_argument("--done", default=None,
+                   help="**推荐**：显式指定完成判据（| 分隔）。不给才用正则猜")
+    p.add_argument("--assume", default=None, help="我做的假设，| 分隔")
+    p.add_argument("--risks", default=None)
+    p.add_argument("--base", default=None, help="工作目录根")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_contract_import)
 
     p = sub.add_parser("review-paths", help="查改了什么 + 是否越界")
     p.add_argument("repo")
@@ -1136,7 +1625,25 @@ def main() -> int:
     p = sub.add_parser("work-check", help="查工作目录完整性（缺项拒绝收工）")
     p.add_argument("node")
     p.add_argument("--base", default=None)
+    p.add_argument("--strict", action="store_true",
+                   help="有未举证的结论时也拒绝收工（exit=5）")
     p.set_defaults(fn=cmd_work_check)
+
+    p = sub.add_parser("claim", help="登记一条结论（事实断言必须当场跑证据命令）")
+    p.add_argument("node")
+    p.add_argument("--text", required=True, help="结论，一句话")
+    p.add_argument("--verify", default=None, help="可复现的**只读**命令")
+    p.add_argument("--expect", default=None, help="命令输出里必须出现的片段")
+    p.add_argument("--cwd", default=None, help="命令在哪个目录跑")
+    p.add_argument("--as-speculation", dest="as_speculation", action="store_true",
+                   help="明确标成推测（含'可能/大概'等词时必需）")
+    p.add_argument("--allow-nonzero", dest="allow_nonzero", action="store_true",
+                   help="允许命令非 0 退出（如 grep 无匹配）")
+    p.set_defaults(fn=cmd_claim)
+
+    p = sub.add_parser("claims", help="看某节点的结论台账")
+    p.add_argument("node")
+    p.set_defaults(fn=cmd_claims)
 
     a = ap.parse_args()
     return a.fn(a)
