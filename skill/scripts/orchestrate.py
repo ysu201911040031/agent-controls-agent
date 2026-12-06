@@ -3062,36 +3062,52 @@ def cmd_dispatch_note(a) -> int:
     if not n:
         return die(3, f"[拒绝] 没有节点 {a.node!r}")
 
-    # 预算硬闸门：**超限就不许再派活**
+    # 「下一手归谁」——**第一个判据，因为它回答"该不该派"这个总问题**
     #
-    # 依据 CrewAI `agent_executor.py`：`max_iter` 超限时**强制要答案**而不是报错。
-    # 它的做法比我原来好：报错会让整轮卡住，强制收口能拿到已有成果。
-    b = n.get("budget") or {}
-    if int(b.get("turns") or 0) > TURN_LIMIT_DEFAULT or \
-       int(b.get("tokens") or 0) > TOKEN_LIMIT_DEFAULT:
-        print(f"[拒绝] 预算已超限，不再生成派单。", file=sys.stderr)
-        print(f"       turn {b.get('turns', 0)}/{TURN_LIMIT_DEFAULT}　"
-              f"token {b.get('tokens', 0)}/{TOKEN_LIMIT_DEFAULT}", file=sys.stderr)
-        print(f"       按 CrewAI 的做法：**不要再派新活，直接交回收单**（receipt）。", file=sys.stderr)
-        print(f"       把没做完的写进 `not_done`，下一轮再继续 —— 这样已有成果不丢。", file=sys.stderr)
-        print(f"       或者 `skip` 掉剩下的，收口。", file=sys.stderr)
-        return die(10, "")
+    # 依据 AO：aoOwnsNextStep 是**判断**，不是展示。
+    # 2026-12-07 改成三值 + 提到最前：
+    #   原来是"预算 → 层数 → owner"，后果是**预算超的节点报 10（预算问题）**
+    #   而不是 6（根本不该派）。两个都对，但**顺序应该反过来**：
+    #   先判"该不该派"，再说"为什么不该"。
+    owner = derive_owner(n)
+    if owner == "human":
+        b = n.get("budget") or {}
+        print(f"[拒绝] 「下一手归人」（{a.node}），不该再生成派单。", file=sys.stderr)
+        print(f"       查原因：orchestrate.py owner {a.node}", file=sys.stderr)
+        print(f"       常见原因：", file=sys.stderr)
+        if int(b.get("turns") or 0) > TURN_LIMIT_DEFAULT or \
+           int(b.get("tokens") or 0) > TOKEN_LIMIT_DEFAULT:
+            print(f"         · **预算已超**（turn {b.get('turns', 0)}/{TURN_LIMIT_DEFAULT}"
+                  f"　token {b.get('tokens', 0)}/{TOKEN_LIMIT_DEFAULT}）", file=sys.stderr)
+            print(f"           → 不要再派新活，**直接交回收单**（receipt），", file=sys.stderr)
+            print(f"             把没做完的写进 `not_done`，下一轮再继续（已有成果不丢）。",
+                  file=sys.stderr)
+            print(f"           （依据 CrewAI：max_iter 超限强制要答案，而不是报错）",
+                  file=sys.stderr)
+        if _depth_of(n) > MAX_DEPTH:
+            print(f"         · 层数已超（{_depth_of(n)}/{MAX_DEPTH}）→ 别再套娃",
+                  file=sys.stderr)
+        if len(n.get("ws_failures") or []) >= 2:
+            print(f"         · 工作区失败 {len(n.get('ws_failures'))} 次 → 两振出局",
+                  file=sys.stderr)
+        if int(n.get("receipt_repairs") or 0) >= 3:
+            print(f"         · 回收单被拒 {n.get('receipt_repairs')} 次 → 它自己改不好",
+                  file=sys.stderr)
+        if n.get("receipts"):
+            print(f"         · **活交上来了**（{len(n.get('receipts'))} 份回收单）"
+                  f"→ 该你验收", file=sys.stderr)
+            print(f"           → orchestrate.py receipts {a.node}", file=sys.stderr)
+        return die(6, "")
+    if owner == "setup":
+        print(f"[拒绝] 契约还不是 active（当前 {n.get('state')}），先批准再派单。",
+              file=sys.stderr)
+        print(f"       orchestrate.py contract-active {a.node} --by-user", file=sys.stderr)
+        return die(6, "")
 
-    # 层数熔断：超了就不许再生成派单（= 不许再派活）
+    # 层数熔断（owner 已经覆盖，这里保留是因为 check_depth 有更详细的提示）
     bad = check_depth(n, a.node)
     if bad:
         return bad
-
-    # 「下一手归谁」必须接进判据，否则 owner 只是个字段
-    # 依据 AO：aoOwnsNextStep 是**判断**，不是展示
-    owner = derive_owner(n)
-    if owner == "human":
-        print(f"[拒绝] 「下一手归人」（{a.node}），不该再生成派单。", file=sys.stderr)
-        print(f"       查原因：orchestrate.py owner {a.node}", file=sys.stderr)
-        print(f"       常见原因：预算/层数超了、两次失败、回收单没改好、契约没批、",
-              file=sys.stderr)
-        print(f"                或者**活已经交上来了在等你验收**。", file=sys.stderr)
-        return die(6, "")
 
     paths = [p.replace("\\", "/") for p in (n.get("allowed_paths") or [])]
     done = n.get("done_when") or []
@@ -3268,6 +3284,54 @@ def cmd_dispatch_note(a) -> int:
     L.append("")
 
     out = "\n".join(L)
+
+    # 长度闸门
+    #
+    # 实测（2026-12-07，四种场景）：派单**几乎恒定 1831 字符起**，
+    # 只随路径数线性增长（约 2.8 字符/条）。
+    #   done_when 5 条   → +0
+    #   strict  10 条    → +0
+    #   80 个长路径       → +225
+    # 说明它**不复制契约内容**，只放命令用法 —— 这是「外部文字不拼进派单」那条纪律
+    # 顺带带来的好处：派单不会因为契约变大而膨胀。
+    #
+    # 所以真正该防的不是"总长度"，是**路径数失控**（一个契约包了几百个文件 = 范围没想清）。
+    # 两条一起看：
+    #   · 路径 > 80  → 拒绝（这已经不是"一件事"，该拆）
+    #   · 总长 > 12000 → 拒绝（兜底，防别的东西悄悄变长）
+    n_chars = len(out)
+    n_paths = len(paths)
+    MAX_PATHS = 80
+    MAX_CHARS = 12000
+
+    if n_paths > MAX_PATHS:
+        return die(6,
+                   f"[拒绝] 契约里 {n_paths} 个路径，超过上限 {MAX_PATHS}。",
+                   f"       一个契约包 {n_paths} 个文件，说明「这件事」的边界没想清。",
+                   "",
+                   "       三种处理：",
+                   "         ① 拆成几个节点，一个节点一件事",
+                   "         ② 收紧路径（用目录通配如 `View/Foo/**` 代替逐个列）",
+                   "         ③ 确实要动这么多：说明理由，人工放宽上限",
+                   "",
+                   f"       现在派单 {n_chars:,} 字符 —— 路径越多，执行方越容易漏。")
+
+    if n_chars > MAX_CHARS:
+        return die(6,
+                   f"[拒绝] 派单 {n_chars:,} 字符，超过上限 {MAX_CHARS:,}。",
+                   f"       实测正常派单约 1831 起，路径 2.8 字符/条。",
+                   f"       你现在 {n_paths} 个路径 / {n_chars:,} 字符 —— 有东西不正常地变长了。",
+                   "",
+                   "       查一下：是不是 contract 里塞了长段落、或者 contexts 太多。",
+                   "       派单太长，执行方会挑着看，等于没派。")
+
+    if n_chars > 8000 or n_paths >= 30:
+        print(f"⚠ 派单偏大：{n_chars:,} 字符 / {n_paths} 个路径"
+              f"（正常约 1831 字符起）", file=sys.stderr)
+        print(f"  上限：{MAX_PATHS} 路径 / {MAX_CHARS:,} 字符。"
+              f"超了会被拒绝。", file=sys.stderr)
+        print(f"  如果是正常的大改动，忽略这条警告。", file=sys.stderr)
+        print(file=sys.stderr)
 
     if a.write:
         wt = Path(a.write)
@@ -3661,8 +3725,8 @@ def cmd_context(a) -> int:
 
 OWNER_DESC = {
     "agent": "agent 在推（人不用管）",
-    "human": "轮到人（agent 卡住了或做完了）",
-    "none":  "完事了",
+    "human": "轮到人 —— **agent 推不动了**（预算/层数/失败/卡死）",
+    "setup": "还没轮到 agent —— 契约还没批，流程没启动",
 }
 
 
@@ -3670,19 +3734,35 @@ def derive_owner(n: dict) -> str:
     """
     算「下一手归谁」。**纯函数：只看 n，不改任何东西。**
 
+    返回三值，不是两值：
+
+    | 值 | 含义 |
+    |---|---|
+    | `agent` | agent 该动手（契约已批、还没交活）|
+    | `human` | **agent 推不动了**，只有人能解（预算/层数/失败/卡死）|
+    | `setup` | **流程还没启动**（契约还是 draft/review）—— 不是"推不动" |
+
+    为什么要有 `setup`（2026-12-07 修）：
+      原来只有两值，`state != active` 一律判 `human`。
+      后果：**刚创建的节点 owner 就是 human** → `dispatch-note` 直接拒绝，
+      连正常开工都做不到。
+      把「还没轮到 agent」和「agent 推不动了」混成一类，语义错了。
+
     判据（按优先级，前者压过后者）：
 
-    1. 预算超了 → human（agent 推不动了，得人来决定跳过还是拆）
-    2. 层数超了 → human（无限套娃，必须人打断）
-    3. 两次失败 → human（两振出局，agent 不该再试）
-    4. 越界了   → human（改了契约外文件，得人看）
-    5. 回收单被拒 ≥3 次 → human（它自己改不好了）
-    6. 契约还没 active → human（还没批准，agent 不该动手）
-    7. 有一份填好的回收单且没被拒 → human（活交上来了，等人验收）
-    8. 其它 → agent（还在干，别打扰）
+    **先看 agent 是不是真推不动了**：
+      1. 预算超了 → human
+      2. 层数超了 → human
+      3. 工作区失败 ≥2 次 → human
+      4. 回收单被拒 ≥3 次 → human
+    **再看流程到哪一步了**：
+      5. 契约不是 active → setup（还没轮到 agent，不是它推不动）
+      6. 已有回收单 → human（活交上来了，等人验收）
+      7. 其它 → agent
 
-    这个顺序不是拍的：前 5 条都是「agent 推不下去了」，
-    第 6 条是「还没轮到 agent」，第 7 条是「agent 干完了」。
+    这个顺序的道理：**"推不动"要压过"还没开始"**。
+    一个 draft 但预算已超的节点，应该报 human（因为批了也没用），
+    而不是 setup（让人以为批完就能跑）。
     """
     b = n.get("budget") or {}
     if int(b.get("turns") or 0) > TURN_LIMIT_DEFAULT:
@@ -3695,11 +3775,12 @@ def derive_owner(n: dict) -> str:
         return "human"
     if int(n.get("receipt_repairs") or 0) >= 3:
         return "human"
-    if n.get("state") != "active":
-        return "human"
 
-    rs = n.get("receipts") or []
-    if rs:
+    # 到这儿说明 agent 没有"推不动"的硬理由，看流程阶段
+    if n.get("state") != "active":
+        return "setup"
+
+    if n.get("receipts"):
         # 交过回收单 = 活交上来了，等人验收
         return "human"
 
@@ -3723,7 +3804,8 @@ def cmd_owner(a) -> int:
         return die(3, f"[拒绝] 没有节点 {a.node!r}")
 
     o = derive_owner(n)
-    print(f"# {a.node} 下一手归：**{'人' if o == 'human' else 'agent'}**（{o}）\n")
+    LABEL = {"human": "人", "agent": "agent", "setup": "还没轮到 agent"}
+    print(f"# {a.node} 下一手归：**{LABEL[o]}**（{o}）\n")
     print(f"  {OWNER_DESC[o]}")
     print()
 
@@ -3732,37 +3814,55 @@ def cmd_owner(a) -> int:
     b = n.get("budget") or {}
     rows = [
         ("预算 turn", f"{b.get('turns', 0)} / {TURN_LIMIT_DEFAULT}",
-         int(b.get("turns") or 0) > TURN_LIMIT_DEFAULT),
+         int(b.get("turns") or 0) > TURN_LIMIT_DEFAULT, "human"),
         ("预算 token", f"{b.get('tokens', 0)} / {TOKEN_LIMIT_DEFAULT}",
-         int(b.get("tokens") or 0) > TOKEN_LIMIT_DEFAULT),
+         int(b.get("tokens") or 0) > TOKEN_LIMIT_DEFAULT, "human"),
         ("层数 depth", f"{_depth_of(n)} / {MAX_DEPTH}",
-         _depth_of(n) > MAX_DEPTH),
+         _depth_of(n) > MAX_DEPTH, "human"),
         ("工作区失败", f"{len(n.get('ws_failures') or [])} 次（≥2 就退）",
-         len(n.get("ws_failures") or []) >= 2),
+         len(n.get("ws_failures") or []) >= 2, "human"),
         ("回收单被拒", f"{int(n.get('receipt_repairs') or 0)} 次（≥3 就退）",
-         int(n.get("receipt_repairs") or 0) >= 3),
-        ("契约状态", n.get("state", "?"), n.get("state") != "active"),
-        ("已有回收单", f"{len(n.get('receipts') or [])} 份", bool(n.get("receipts"))),
+         int(n.get("receipt_repairs") or 0) >= 3, "human"),
+        ("契约状态", n.get("state", "?"), n.get("state") != "active", "setup"),
+        ("已有回收单", f"{len(n.get('receipts') or [])} 份",
+         bool(n.get("receipts")), "human"),
     ]
-    for name, val, hit in rows:
-        mark = "**触发** → human" if hit else "未触发"
+    first_hit = None
+    for name, val, hit, target in rows:
+        if hit and first_hit is None:
+            first_hit = target
+            mark = f"**触发** → {target}"
+        elif hit:
+            mark = f"也会触发 {target}（被上面的压过）"
+        else:
+            mark = "未触发"
         print(f"  {name:12} {val:28} {mark}")
     print()
 
     if o == "human":
-        print("## 该做什么\n")
+        print("## 该做什么（agent 推不动了）\n")
         if int(b.get("turns") or 0) > TURN_LIMIT_DEFAULT:
             print("  预算超了：`skip` 掉这件，或拆成几件小的。")
+        elif int(b.get("tokens") or 0) > TOKEN_LIMIT_DEFAULT:
+            print("  token 超了：`skip` 掉这件，或拆成几件小的。")
         elif _depth_of(n) > MAX_DEPTH:
             print("  层数超了：别再派，把这件事 skip 掉。")
         elif len(n.get("ws_failures") or []) >= 2:
             print("  两振出局：`workspace-drop` 丢工作区，或 `skip`。")
         elif int(n.get("receipt_repairs") or 0) >= 3:
             print("  回收单改不好：让它下次一起交，或 `skip`。")
-        elif n.get("state") != "active":
-            print("  契约没批：`contract-active` 之后 agent 才能动手。")
         elif n.get("receipts"):
             print("  活交上来了：`receipts` 看回收单 → 审 → 验收。")
+    elif o == "setup":
+        print("## 该做什么（流程还没启动）\n")
+        st = n.get("state")
+        if st == "draft":
+            print("  契约还是草稿：`contract-review` 过形式检查，再 `contract-active`。")
+        elif st == "review":
+            print("  契约待批准：`contract-active <节点> --by-user`（或 agent 自批，"
+                  "需 --why/--risk/--revert）。")
+        else:
+            print(f"  当前状态 {st!r}，看 `contract-show` 确认下一步。")
     else:
         print("## 别打扰它\n")
         print("  agent 还在推。按当前档位，进度汇报**不该出声**。")
