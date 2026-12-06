@@ -10,6 +10,9 @@ dispatch_guard.json
 trust.json
 contracts/
 _scrub-audit*.json
+skill/scripts/state.json
+skill/scripts/trust.json
+work/
 
 # 编辑器 / 系统
 .vscode/

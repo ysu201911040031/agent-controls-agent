@@ -101,31 +101,74 @@ Agent 有信任分（初始 80/120）。低于阈值，派单直接被拦：
 
 ---
 
-## 工具
+## 用法
+
+### 方式一 · 装成 Skill（推荐）
+
+把 `skill/` 目录复制到你的 Agent 工具的技能目录，之后说「派给 XX」「让另一个 agent 干这个」
+就会自动触发。
+
+```
+skill/
+├── SKILL.md          主文件（方法 + 9 步流程 + 验收 + Gotchas）
+├── QUICKSTART.md     10 分钟上手
+├── references/       5 份方法细节
+└── scripts/orchestrate.py   把硬约束做成机制（不是文档里的提醒）
+```
+
+**第一次用先跑这个**（它会建六个工作子目录）：
+
+```bash
+python skill/scripts/orchestrate.py work-init my-task
+```
+
+### 方式二 · 直接用工具
 
 ```bash
 # 看条款三档定义
-python tools/workflow_ops.py strictness
+python skill/scripts/orchestrate.py strictness
 
 # 起草契约（三步：draft → review → 用户批 active）
-python tools/workflow_ops.py node-contract-draft my-node \
+python skill/scripts/orchestrate.py contract-draft my-node \
     --paths p.txt --done d.txt --rationale "..." --risks "..." \
     --strict "不许推 force::踩过" --advisory "优先复用现有代码" --ignored "本轮不改样式"
-python tools/workflow_ops.py node-contract-review my-node
+python skill/scripts/orchestrate.py contract-review my-node
 
 # 信任分
-python tools/workflow_ops.py trust-tables
-python tools/workflow_ops.py trust
+python skill/scripts/orchestrate.py trust-tables
+python skill/scripts/orchestrate.py trust
 
-# 派单前置校验（会打印可执行命令，不自己派）
-python tools/dispatch_guard.py --node my-node --tasks tasks.txt
+# 审核：改了什么 + 是否越界（越界自动扣分，判不合格）
+python skill/scripts/orchestrate.py review-paths <repo> --expect "src/,tests/"
 
-# 审核：改了什么 + 是否越界
-python tools/review_kit.py paths <repo> --expect "src/,tests/"
+# 收工前查工作目录完整性（缺项会拒）
+python skill/scripts/orchestrate.py work-check my-node
 ```
 
 > 工具是为某个特定 Agent 工具链写的，**换环境要改调用部分**。
-> 但 `docs/` 里的方法论是环境无关的。
+> 但 `docs/` 和 `skill/` 里的方法论是环境无关的。
+
+---
+
+## 动手前先建目录（六个固定子目录）
+
+```bash
+python skill/scripts/orchestrate.py work-init <节点名>
+```
+
+| 目录 | 谁写 | 放什么 |
+|---|---|---|
+| `00-需求` | 需求方 | 用户原话、解读、已明确的边界 |
+| `01-契约` | 执行方起草，用户批 | 改哪些文件、怎么算完成 |
+| `02-协作` | 执行方 | 派给谁、商讨了什么、子代理分工 |
+| `03-记录` | 执行方 | 改了什么、遇到什么坑、**试过什么没用** |
+| `04-产出` | 执行方 | 实际交付物 |
+| `05-验收` | 审核方 | 三查三核、结论、未闭环清单 |
+
+**为什么必须动手前建**：事后补登记，记的一定是回忆。
+实测过——事后补 8 个任务，**36 条路径里 24 条是按模板拼出来的假路径（67%）**。
+
+---
 
 ---
 
@@ -133,7 +176,9 @@ python tools/review_kit.py paths <repo> --expect "src/,tests/"
 
 **如果你只想抄方法**：读 `docs/01` → `02` → `03` → `04`，半小时能看完。
 
-**如果你想抄实现**：加读 `docs/06` `07` `09` + `tools/`。
+**如果你想直接用**：进 [`skill/`](skill/)，跑 `work-init` → 填需求 → 起草契约。
+
+**如果你想抄实现**：加读 `docs/06` `07` `09` + `skill/scripts/`。
 
 **如果你在复盘自己的 Agent 翻车**：先读 `case-*` 三篇，再对照 `docs/02`。
 
