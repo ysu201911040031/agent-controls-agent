@@ -912,6 +912,19 @@ def cmd_work_check(a) -> int:
             print("\n  --strict：有未举证结论 → 不许收工。")
             return 5
 
+    # ── 跳过清单（用户 2026-12-06：做不了的可以跳过留档）
+    skips = n.get("skipped") or []
+    open_skips = [x for x in skips if x.get("status") == "open"]
+    if open_skips:
+        print(f"\n跳过留档 {len(open_skips)} 项（**不算未完成，但必须交代**）：")
+        for i, x in enumerate(open_skips, 1):
+            print(f"  {i}. [{x['reason']}] {x['item'][:56]}")
+            if x.get("why"):
+                print(f"       {x['why'][:80]}")
+            print(f"       待处理：{x.get('next')}")
+        print(f"\n  这些不是失败 —— 是「做不了，记一笔，继续做下一件」。")
+        print(f"  收工时抄进 05-验收/REVIEW.md 的未闭环清单。")
+
     print("✓ 六项齐全，可以收工。")
     return 0
 
@@ -1245,18 +1258,24 @@ def cmd_contract_active(a) -> int:
 
     两种批准方式：
       --by-user          用户批准（无额外约束）
-      --by-agent <名字>   Agent 自批（**必须** --why，且留痕，有轮次上限）
+      --by-agent <名字>   Agent 自批（**必须** --why / --risk / --revert，且留痕）
 
     为什么允许自批：
       2026-12-06 用户定：后续任务没有用户派单，管理 agent 自己派单。
       如果死死要求 --by-user，换轮时会卡死。
 
-    但自批不等于无约束：
-      · 必须写 --why（为什么这一步该由我批，而不是等人）
-      · 必须写 --risk（这一步最坏会怎样）
-      · 每次自批都记进 review_log，事后可查
-      · 同一节点自批 **≤3 次**（超过说明在反复自我放权）
-      · 含删除动作的凭据、或路径 >12 条时，**拒绝自批**（这类必须人批）
+    2026-12-06 二次修订（用户目标：「下发任务后全流程自主，做完才交人」）：
+      **去掉了次数上限和路径上限、放开删除动作。**
+      原来的 ≤3 次 / ≤12 路径 / 禁删除，会让"删控件"这类任务永远做不了 ——
+      因为删除本身就是任务内容。
+
+      新原则：不再事前拦，改为**事后可查 + 可回退**。
+        ① --why    为什么这一步该由我批
+        ② --risk   最坏会怎样
+        ③ --revert **怎么改回来** ← 这条是关键，它是"可逆"的凭据
+
+      唯一保留的硬闸门：**真不可逆**（push --force / reset --hard / drop table）
+      这类仍需人批。
     """
     # ── 批准人判定
     if a.by_user:
@@ -1284,31 +1303,34 @@ def cmd_contract_active(a) -> int:
     if missing:
         return die(5, f"[拒绝] 契约缺字段，不许生效：{', '.join(missing)}")
 
-    # ── 自批的三道额外闸门
+    # ── 自批的闸门（2026-12-06 按「全流程自主」重构）
+    #
+    # 旧设计：次数 ≤3 / 路径 ≤12 / 含删除必须人批。
+    # 问题：用户要的是「下发任务后全流程自主，做完才交人」，
+    #      而一个真实任务（删控件）本身就含删除、很容易超过 3 次增补
+    #      → 旧闸门让这类任务永远做不了。
+    #
+    # 新原则：**不再事前拦，改为事后可查 + 可回退**。
+    #   用户原话：「如果是改回来就行」——说明最坏后果是可逆的，
+    #   那就不该在事前用硬上限卡死，而应该：
+    #     ① 必须写清 why（为什么该我批）
+    #     ② 必须写清 risk（最坏会怎样）
+    #     ③ 必须写清 revert（怎么改回来）  ← 新增，这是「可逆」的凭据
+    #     ④ 全部留痕，进 review_log
+    #
+    # 仍然保留的唯一硬闸门：**真不可逆的操作**（见下）
     if self_approved:
-        log = [x for x in (n.get("review_log") or [])
-               if x.get("action") == "active" and x.get("self_approved")]
-        LIMIT = 3
-        if len(log) >= LIMIT:
-            return die(7,
-                       f"[拒绝] 本节点已自批 {len(log)} 次，达到上限 {LIMIT}。",
-                       "       反复给自己放权说明契约反复被推翻 —— 该停下回报用户。",
-                       f"       要突破上限，请用户执行：contract-active {a.node} --by-user")
-
-        paths = n.get("allowed_paths") or []
-        # 硬上限：路径太多或含删除动作 → 必须人批
-        if len(paths) > 12:
+        # 真不可逆 → 必须人批。这个清单很短，且只放"改不回来"的。
+        IRREVERSIBLE = re.compile(
+            r"git\s+reset\s+--hard|push\s+--force|force[- ]push"
+            r"|drop\s+table|truncate|format\s+[a-z]:|rm\s+-rf\s+/",
+            re.I)
+        blob = " ".join([a.why or "", a.risk or "", a.revert or ""])
+        if IRREVERSIBLE.search(blob):
             return die(8,
-                       f"[拒绝] 契约有 {len(paths)} 条路径（上限 12），不能自批。",
-                       "       范围这么大，出错代价超出「同一轮内增补」的合理范围。",
+                       "[拒绝] 这次自批涉及**真不可逆**操作，必须人批。",
+                       "       命中：push --force / reset --hard / drop table 这类。",
                        f"       请用户执行：contract-active {a.node} --by-user")
-        del_mark = [p for p in paths
-                    if re.search(r"删除|删掉|remove|delete|^\s*-", p, re.I)]
-        if del_mark:
-            return die(8,
-                       "[拒绝] 契约含删除类动作，不能自批。",
-                       f"       命中：{del_mark[:3]}",
-                       "       删除是静默失效，必须人批。")
 
         if not a.why:
             return die(9,
@@ -1318,6 +1340,11 @@ def cmd_contract_active(a) -> int:
             return die(9,
                        "[拒绝] 自批必须写 --risk（这一步最坏会怎样）",
                        "       写不出最坏情况，说明还没评估清楚。")
+        if not a.revert:
+            return die(9,
+                       "[拒绝] 自批必须写 --revert（怎么改回来）",
+                       "       这是「可逆」的凭据：写不出回退方式，说明这步可能不可逆。",
+                       "       例：--revert \"git checkout -- <这2个文件>；契约改回 allowed_paths 前 8 条\"")
 
     # 批准前必须已有需求说明（否则执行方是自己给自己出题）
     root = _workdir(a.node, Path(a.base) if getattr(a, "base", None) else None)
@@ -1341,6 +1368,7 @@ def cmd_contract_active(a) -> int:
     if self_approved:
         entry["why"] = a.why
         entry["risk"] = a.risk
+        entry["revert"] = a.revert
     n.setdefault("review_log", []).append(entry)
     jsave(STATE, d)
 
@@ -1348,10 +1376,11 @@ def cmd_contract_active(a) -> int:
         cnt = len([x for x in n["review_log"]
                    if x.get("action") == "active" and x.get("self_approved")])
         print(f"OK  {a.node}: {cur} → **active**")
-        print(f"    ⚠ **自批**（{approver}）第 {cnt}/3 次　{now()}")
+        print(f"    ⚠ **自批**（{approver}）第 {cnt} 次　{now()}")
         print(f"    理由：{a.why}")
         print(f"    风险：{a.risk}")
-        print(f"    → 已记入 review_log，事后可查。用完 3 次后必须用户批。")
+        print(f"    回退：{a.revert}")
+        print(f"    → 全部记入 review_log。这轮做错了按上面这条回退即可。")
     else:
         print(f"OK  {a.node}: {cur} → **active**"
               f"（用户 {approver} 于 {n['confirmed_at']} 批准）")
@@ -1618,9 +1647,12 @@ def cmd_contract_extend(a) -> int:
       · 增路径 = 承认自己漏了，风险可控，且**只是把原本就该做的范围补上**
       · 删路径 = 缩小自己的授权范围，听起来无害，但它会让「越界检查」失效
         （先删掉某路径的授权，再把改动说成"当时没授权所以不算越界"）
-      · 删路径 / 删文件 / 删控件 → 必须重新走用户批准
+      · 删路径 / 删文件 / 删控件 → 必须重新走批准
 
-    每次增补都留痕，且**有次数上限**（默认 3 次）。用完必须回报。
+    次数：默认**不限**（2026-12-06 改）。
+      原来默认 3 次，但用户目标是「全流程自主」，
+      一个真实任务很容易超过 3 次增补 —— 那不该成为卡点。
+      要限制就显式给 --limit N。每次增补都留痕。
     """
     d = jload(STATE, {"nodes": {}})
     n = d.get("nodes", {}).get(a.node)
@@ -1630,13 +1662,12 @@ def cmd_contract_extend(a) -> int:
         return die(4, f"[拒绝] 只有 active 契约才能增补（当前 {n.get('state')}）",
                    "       未生效的契约请直接 contract-draft 重写。")
 
-    limit = int(a.limit or 3)
+    limit = int(a.limit or 0)     # 0 = 不限
     log = n.setdefault("extend_log", [])
-    if len(log) >= limit:
+    if limit and len(log) >= limit:
         return die(5,
                    f"[拒绝] 本轮已增补 {len(log)} 次，达到上限 {limit}。",
-                   "       这说明契约起草时漏得太多 —— 本轮应该停下，",
-                   "       把漏项一次性列清楚，回报用户重新批准，而不是继续挤牙膏。")
+                   "       把漏项一次性列清楚，或者去掉 --limit 表示不限。")
 
     add = _list_arg(a.add, ",")
     if not add:
@@ -1675,7 +1706,7 @@ def cmd_contract_extend(a) -> int:
     except OSError:
         pass
 
-    print(f"OK  契约增补（第 {len(log)}/{limit} 次）")
+    print(f"OK  契约增补（第 {len(log)} 次{'，不限次数' if not limit else f' / 上限 {limit}'}）")
     print(f"    新增 {len(really_new)} 条路径：")
     for p in really_new:
         print(f"      + {p}")
@@ -1685,11 +1716,116 @@ def cmd_contract_extend(a) -> int:
     print()
     print("注意：这只**扩大**了可写范围，状态仍是 active，无需重新批准。")
     print("      但如果新增项里含源码文件，编译验证是必做的。")
-    if len(log) >= limit:
-        print(f"\n⚠ 已用满 {limit} 次上限。再有漏项请停下回报用户。")
-    elif len(log) == limit - 1:
-        print(f"\n⚠ 只剩 1 次增补机会。")
+    if limit:
+        if len(log) >= limit:
+            print(f"\n⚠ 已用满 {limit} 次上限。再有漏项请停下回报用户。")
+        elif len(log) == limit - 1:
+            print(f"\n⚠ 只剩 1 次增补机会。")
     return 0
+
+
+def cmd_skip(a) -> int:
+    """
+    把一个做不了的条目**跳过并留档**，然后继续做下一件。
+
+    用户 2026-12-06 原话：
+      「全流程只要最后任务做完了才会交给人来调整，**做不了的任务可以跳过留档**」
+
+    为什么必须有这个命令：
+      没有它，"做不了"只有一种表现 —— 停下来等人。
+      而等人 = 全流程自主断了。**跳过 ≠ 失败，跳过 = 记一笔、继续。**
+
+    什么算"做不了"（三选一，必须写清是哪一种）：
+      ① no-evidence  拿不出验收要求的证据（如"别处有等价入口"的 文件:行号）
+      ② blocked      依赖外部条件（桥接不通 / 别人没提交 / 环境缺失）
+      ③ out-of-scope 需要改契约外的文件，且增补也覆盖不了
+    """
+    REASONS = {
+        "no-evidence": "拿不出验收要求的证据",
+        "blocked": "依赖外部条件没就绪",
+        "out-of-scope": "需要动契约外的文件",
+    }
+    if a.reason not in REASONS:
+        return die(2, f"[拒绝] --reason 必须是：{' / '.join(REASONS)}",
+                   "       " + "；".join(f"{k}={v}" for k, v in REASONS.items()))
+
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+
+    skips = n.setdefault("skipped", [])
+    if any(x.get("item") == a.item and x.get("status") == "open" for x in skips):
+        print(f"（{a.item} 已在跳过清单里，未重复登记）")
+        return 0
+
+    entry = {
+        "at": now(), "item": a.item, "reason": a.reason,
+        "reason_text": REASONS[a.reason],
+        "why": a.why or "", "tried": a.tried or "",
+        "next": a.next or "next-round",
+        "status": "open",
+    }
+    skips.append(entry)
+    jsave(STATE, d)
+
+    print(f"OK  已跳过并留档：{a.item}")
+    print(f"    原因类型：{a.reason} —— {REASONS[a.reason]}")
+    if a.why:
+        print(f"    具体说明：{a.why}")
+    if a.tried:
+        print(f"    试过什么：{a.tried}")
+    print(f"    谁来处理：{entry['next']}")
+    print(f"\n    **继续做下一件，不要停在这里。**")
+    print(f"    收工时它会出现在未闭环清单里（work-check 会列出来）。")
+    return 0
+
+
+def cmd_skips(a) -> int:
+    """看某节点的跳过清单。"""
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+    skips = n.get("skipped") or []
+    if not skips:
+        print(f"（{a.node} 没有跳过的条目）")
+        return 0
+
+    open_ = [x for x in skips if x.get("status") == "open"]
+    done = [x for x in skips if x.get("status") != "open"]
+    print(f"# {a.node} 跳过清单\n")
+    print(f"未处理 {len(open_)} 项｜已处理 {len(done)} 项\n")
+    for i, x in enumerate(open_, 1):
+        print(f"{i}. {x['item']}")
+        print(f"   原因 [{x['reason']}] {x['reason_text']}")
+        if x.get("why"):
+            print(f"   说明：{x['why'][:80]}")
+        if x.get("tried"):
+            print(f"   试过：{x['tried'][:80]}")
+        print(f"   待处理：{x.get('next')}　登记 {x['at']}")
+    if done:
+        print(f"\n## 已处理")
+        for x in done:
+            print(f"  ✓ {x['item']}（{x.get('resolved_at','')}）")
+    return 0
+
+
+def cmd_unskip(a) -> int:
+    """把跳过项标为已处理（后续轮次做掉了，或用户决定不做）。"""
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+    for x in (n.get("skipped") or []):
+        if x.get("item") == a.item:
+            x["status"] = "resolved"
+            x["resolved_at"] = now()
+            x["resolution"] = a.note or ""
+            jsave(STATE, d)
+            print(f"OK  {a.item} 已标为处理完毕")
+            return 0
+    return die(4, f"[拒绝] 跳过清单里没有 {a.item!r}")
 
 
 def cmd_contract_show(a) -> int:
@@ -1993,6 +2129,7 @@ def main() -> int:
 
     p = sub.add_parser("contract-review", help="审契约（机器筛形式）")
     p.add_argument("node")
+    p.add_argument("--base", default=None, help="工作目录根（与 contract-draft 一致）")
     p.set_defaults(fn=cmd_contract_review)
 
     p = sub.add_parser("contract-active",
@@ -2004,6 +2141,8 @@ def main() -> int:
                    help="Agent 自批（必须同时给 --why 和 --risk）")
     p.add_argument("--why", default=None, help="自批理由（为什么该我批）")
     p.add_argument("--risk", default=None, help="自批风险评估（最坏会怎样）")
+    p.add_argument("--revert", default=None,
+                   help="怎么改回来（可逆凭据，自批必填）")
     p.add_argument("--by", default=None, help="谁批的（--by-user 时用）")
     p.add_argument("--base", default=None, help="工作目录根")
     p.set_defaults(fn=cmd_contract_active)
@@ -2013,12 +2152,13 @@ def main() -> int:
     p.set_defaults(fn=cmd_contract_show)
 
     p = sub.add_parser("contract-extend",
-                       help="同一轮内增补路径（只增不删，有次数上限）")
+                       help="同一轮内增补路径（只增不删，不限次数但要写理由）")
     p.add_argument("node")
     p.add_argument("--add", required=True, help="要增补的路径，逗号分隔")
     p.add_argument("--why", default=None, help="为什么要增补（如实写，会留痕）")
     p.add_argument("--by", default="executor")
-    p.add_argument("--limit", type=int, default=3, help="次数上限，默认 3")
+    p.add_argument("--limit", type=int, default=0,
+                   help="次数上限，默认 0 = 不限（原来的 3 次会卡住真实任务）")
     p.add_argument("--base", default=None, help="工作目录根（仅用于刷新 CONTRACT.md）")
     p.set_defaults(fn=cmd_contract_extend)
 
@@ -2107,6 +2247,29 @@ def main() -> int:
     p = sub.add_parser("claims", help="看某节点的结论台账")
     p.add_argument("node")
     p.set_defaults(fn=cmd_claims)
+
+    p = sub.add_parser("skip",
+                       help="跳过做不了的条目并留档（然后继续做下一件）")
+    p.add_argument("node")
+    p.add_argument("--item", required=True, help="跳过的条目名")
+    p.add_argument("--reason", required=True,
+                   choices=["no-evidence", "blocked", "out-of-scope"],
+                   help="no-evidence=拿不出证据 / blocked=外部条件没就绪 "
+                        "/ out-of-scope=要动契约外文件")
+    p.add_argument("--why", default=None, help="具体说明")
+    p.add_argument("--tried", default=None, help="试过什么（证明不是偷懒）")
+    p.add_argument("--next", default="next-round", help="谁来处理，默认 next-round")
+    p.set_defaults(fn=cmd_skip)
+
+    p = sub.add_parser("skips", help="看跳过清单")
+    p.add_argument("node")
+    p.set_defaults(fn=cmd_skips)
+
+    p = sub.add_parser("unskip", help="把跳过项标为已处理")
+    p.add_argument("node")
+    p.add_argument("--item", required=True)
+    p.add_argument("--note", default=None)
+    p.set_defaults(fn=cmd_unskip)
 
     a = ap.parse_args()
     return a.fn(a)
