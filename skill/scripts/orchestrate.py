@@ -318,6 +318,11 @@ def cmd_claim(a) -> int:
         # 容忍 +1：grep 可能同时命中定义/声明
         # 但**不允许少于** —— 说"3 处"却只有 2 行，肯定是命令范围不对
         if actual_n > claimed_n + 1 or actual_n < claimed_n:
+            # 失败也要计费：**它确实跑了一次命令、消耗了一轮**
+            # 2026-12-07 修：原来只在成功时 _tick，失败的 claim 不记账
+            # → 预算会低估，越返工越低估，最后"看起来还有预算"
+            _tick(n, "claim-rejected")
+            jsave(STATE, d)
             print()
             print(f"[拒绝] 结论说「{claimed_n}」，但命令实际输出 {actual_n} 行。")
             print(f"       结论：{text[:70]}")
