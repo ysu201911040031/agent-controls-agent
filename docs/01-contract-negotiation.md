@@ -131,10 +131,10 @@ grep 停止 → 找到 MainPageForm.ui:291
 ```bash
 # DSH 起草
 py dsh_ops.py node-contract-draft TASK-X \
-    --paths contracts/regprobe-paths.txt \
-    --done contracts/regprobe-done.txt \
-    --rationale contracts/regprobe-why.md \
-    --risks contracts/regprobe-risks.md \
+    --paths contracts/task-paths.txt \
+    --done contracts/task-done.txt \
+    --rationale contracts/task-why.md \
+    --risks contracts/task-risks.md \
     --assume "第三页的停止与这页语义等价"
 
 # DSH 提交评审

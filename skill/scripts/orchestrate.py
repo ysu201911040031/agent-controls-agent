@@ -203,9 +203,9 @@ def cmd_claim(a) -> int:
     登记一条结论，必须当场跑证据命令并匹配成功。
 
     用法：
-      claim <node> --text "calibrationDeal 全仓只有一处调用" \
-                   --verify "git -C <repo> grep -n calibrationDeal -- '*.cpp' '*.h'" \
-                   --expect "CommunicateCtrlForm.cpp:2496"
+      claim <node> --text "someHandler 全仓只有一处调用" \
+                   --verify "git -C <repo> grep -n someHandler -- '*.cpp' '*.h'" \
+                   --expect "src/Foo.cpp:123"
     """
     d = jload(STATE, {"nodes": {}})
     n = _node(d, a.node)
@@ -253,7 +253,7 @@ def cmd_claim(a) -> int:
 
     # 「查无」的处理：`grep` 无匹配时退出码 1、输出为空，这是正常结果，不是失败。
     # 2026-12-06 实测：`grep -c` 无匹配输出为空（不是 0），导致 --expect 永远不命中。
-    # 所以提供 --expect-none：断言「输出里不该出现某内容」（用来说「第三页没有 btn_db」）。
+    # 所以提供 --expect-none：断言「输出里不该出现某内容」（用来说「第三页没有 btnStart」）。
     if a.expect_none:
         if a.expect_none in out:
             print(f"[拒绝] 断言「不该出现 {a.expect_none!r}」，但输出里出现了。")
@@ -1906,7 +1906,7 @@ def main() -> int:
     p.add_argument("--expect", default=None, help="命令输出里必须出现的片段")
     p.add_argument("--expect-none", dest="expect_none", default=None,
                    help="断言输出里**不该出现**某内容（用于「查无」类结论，如"
-                        "「第三页没有 btn_db」）")
+                        "「第三页没有 btnStart」）")
     p.add_argument("--cwd", default=None, help="命令在哪个目录跑")
     p.add_argument("--as-speculation", dest="as_speculation", action="store_true",
                    help="明确标成推测（含'可能/大概'等词时必需）")

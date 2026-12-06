@@ -37,9 +37,9 @@ $PY $S claims my-task                # 看哪些结论有据、哪些是推测
 
 ```bash
 $PY $S claim my-task \
-  --text   "calibrationDeal 全仓只有一处调用" \
-  --verify "git -C <repo> grep -n calibrationDeal -- '*.cpp' '*.h'" \
-  --expect "CommunicateCtrlForm.cpp:2496"
+  --text   "someHandler 全仓只有一处调用" \
+  --verify "git -C <repo> grep -n someHandler -- '*.cpp' '*.h'" \
+  --expect "src/Foo.cpp:123"
 ```
 
 **它真的会去跑那条命令。** 跑不出 `--expect` 的内容 → 拒绝登记。

@@ -155,9 +155,9 @@ python scripts/orchestrate.py work-check <节点名>
 
 ```bash
 python scripts/orchestrate.py claim <节点> \
-    --text   "calibrationDeal 全仓只有一处调用" \
-    --verify "git -C <repo> grep -n calibrationDeal -- '*.cpp' '*.h'" \
-    --expect "CommunicateCtrlForm.cpp:2496"
+    --text   "someHandler 全仓只有一处调用" \
+    --verify "git -C <repo> grep -n someHandler -- '*.cpp' '*.h'" \
+    --expect "src/Foo.cpp:123"
 ```
 
 **它真的去跑那条命令**，跑不出期望内容就拒绝登记。不是"要求举证"，是"没证据进不来"。
@@ -456,10 +456,19 @@ python scripts/orchestrate.py trust <agent>         # 看历史
 
 ## 变更记录
 
+- v1.4 (2026-12-06)：**第一次跑真实任务后**的实测修复。
+  - **修**：危险命令判定改按**动词位置**判（原来全串子串匹配，
+    `Management` 含 `rm `、`->` 含 `>`、`XxxForm --` 拼出 `rm ` —— 全被误杀）
+  - **修**：表格形式的条款解析（原只认列表项；真实契约用表格写 → 抓出 S0/A0/I0）
+  - **增**：`--expect-none`，用于「查无」类结论（`grep -c` 无匹配时输出为空，不是 0）
+  - **增**：`backup` / `clean` / `reset` 三个命令（我删错台账的教训）
+  - **实测结果**：执行方纠正我 3 处错误；举证闸门拦下 2 次数字不符；
+    19 条结论全部有据；三份文档齐。
+  - **最重要的教训**：`work-check --strict` 返回 0 只证明「没有未举证的结论」，
+    **不证明结论是对的**。
 - v1.3 (2026-12-06)：加**举证闸门**（`claim`）。
   起因：用户问「要不要加监管 agent 防幻觉」。
-  **实测发现那个会话并没有幻觉** —— 核了它最硬的结论（`calibrationDeal` 全仓只有
-  `CommunicateCtrlForm.cpp:2496` 一处调用），是真的；`initBtnGrp` 在 `.cpp:186`，也是真的。
+  **实测发现那个会话并没有幻觉** —— 核了它最硬的结论，是真的。
   它的毛病是**40% 的确定性断言没写依据**，你只能选择信或去查。
   所以不加监管 agent，加举证义务：登记结论时**真的跑那条命令**，跑不出期望就拒绝。
 - v1.2 (2026-12-06)：三个修复 + 一个新增。
