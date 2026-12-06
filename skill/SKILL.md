@@ -123,7 +123,64 @@ python scripts/orchestrate.py unskip <节点> --item "btn_x"   # 后续做掉了
 **跳过 ≠ 失败。跳过 = 记一笔、继续做下一件。**
 收工时 `work-check` 会把它们列进未闭环清单。
 
-### 3 条款分三档，不是一律"不许"
+### 4 动手前开**独立 worktree**，别在主仓库改
+
+```bash
+python scripts/orchestrate.py workspace <节点> --repo <主仓库> --allow-dirty
+```
+
+**为什么必须隔离**（2026-12-06 实测教训）：
+
+执行方直接在主仓库改 → `git status` 里既有「它改的」也有「别人改的」
+→ 验收时 `git diff` **分不清谁改了什么** → **整个越界检查失效**。
+
+主流方案（Composio Agent Orchestrator / Orca / ZeroLabs）都用同一招：
+每个 agent 一个独立 worktree + 独立分支。
+
+**实测代价**：建 4.1 秒 / 占 28 MB（共享 `.git` 对象库，不复制）。
+
+改完过闸：
+
+```bash
+python scripts/orchestrate.py workspace-check <节点>
+# 契约外的改动 → exit=8，直接判不合格
+# 第二次越界 → 提示 Strike 2，整个工作区丢掉
+```
+
+丢弃整个工作区（**改动全部消失，这是「可回退」的终极形式**）：
+
+```bash
+python scripts/orchestrate.py workspace-drop <节点> --force
+```
+
+### 5 **两振出局**：同一类错误两次就丢分支，别试第三次
+
+来自 ZeroLabs 的 2-Strike Triage Rule：
+
+| Strike | 做法 |
+|---|---|
+| 1 | 把编译/测试错误回给**同一个** worker，定向重试 |
+| **2** | **不再试第三次**。丢弃整个分支 |
+
+**理由**：第三次几乎必然还是失败，而每次重试都在烧 token。
+
+### 6 预算硬上限：**turn ≤15 / token ≤50k**
+
+```bash
+python scripts/orchestrate.py budget <节点> --add-turns 3 --add-tokens 12000
+```
+
+| 状态 | 退出码 |
+|---|---|
+| 在预算内 | 0 |
+| **超过 80%** | **5**（别再开新工作，准备收口） |
+| **超出上限** | **9**（circuit breaker，立刻停） |
+
+**为什么必须有**：2026-12-06 实测一个会话跑了 **222 次工具调用**，我一处都没拦。
+
+业界一句话：**「多智能体系统的失控不是质量事故，是账单事故。」**
+
+### 7 条款分三档，不是一律"不许"
 
 | 档 | 违反后果 | 判据 |
 |---|---|---|
@@ -133,7 +190,7 @@ python scripts/orchestrate.py unskip <节点> --item "btn_x"   # 后续做掉了
 
 **全都硬** → 执行方遇到例外只能偷偷违反；**全都软** → 等于没约束。
 
-### 4 违反🟡条款：三条证据 + 多方商讨 + **验收才算数**
+### 8 违反🟡条款：三条证据 + 多方商讨 + **验收才算数**
 
 三条证据（缺一条按🔴算违规）：
 1. `reasons` — 为什么必须违反（不许"我觉得更好"）
@@ -145,7 +202,7 @@ python scripts/orchestrate.py unskip <节点> --item "btn_x"   # 后续做掉了
 
 **登记 ≠ 批准**：登记只是"我说了"，审核方验收才是"允许"。
 
-### 5 分数不是排行榜，是**授权阈值**
+### 9 分数不是排行榜，是**授权阈值**
 
 | 分数 | 后果 |
 |---|---|
@@ -156,7 +213,7 @@ python scripts/orchestrate.py unskip <节点> --item "btn_x"   # 后续做掉了
 
 **没有后果的扣分是装饰。** 所以分数必须接进派单闸门。
 
-### 6 先拆子代理，再考虑新开会话
+### 10 先拆子代理，再考虑新开会话
 
 ```
 任务太大 → 先拆子代理（每个 5~10 步）
@@ -166,7 +223,7 @@ python scripts/orchestrate.py unskip <节点> --item "btn_x"   # 后续做掉了
 
 **拆比新开便宜约 3 倍。** "装不下"可以拆，"该忘掉"才必须新开。
 
-### 7 **同一轮内允许增补路径，不允许删减**
+### 11 **同一轮内允许增补路径，不允许删减**
 
 执行方动手后常发现契约漏了文件 —— 改 `.cpp` 删了槽，必然要动 `.h` 声明。
 这时如果要求"改契约 → 重新走 draft→review→active"，**整轮会卡死**。
@@ -190,7 +247,7 @@ python scripts/orchestrate.py contract-extend <节点> \
 
 **换轮（只读 → 改代码）仍然必须用户重新批准** —— 那是风险等级跃变。
 
-### 7 **动手前先建工作目录**（六个固定子目录）
+### 12 **动手前先建工作目录**（六个固定子目录）
 
 ```bash
 python scripts/orchestrate.py work-init <节点名>
@@ -224,7 +281,7 @@ python scripts/orchestrate.py work-check <节点名>
 > **一个设计取舍**：目录里放**人看的**，`state.json` 里放**机器判的**。
 > 写入时双向生成，不让人手抄 —— 否则两处真相一定不一致。
 
-### 8 **结论要自带可复现依据**（不靠"再派一个 agent 去核实"）
+### 13 **结论要自带可复现依据**（不靠"再派一个 agent 去核实"）
 
 ```bash
 python scripts/orchestrate.py claim <节点> \
@@ -537,6 +594,17 @@ python scripts/orchestrate.py trust <agent>         # 看历史
 
 ## 变更记录
 
+- v1.8 (2026-12-06)：**按主流方案补 P0/P1**（用户：P0和P1）。
+  - **增** `workspace` / `workspace-check` / `workspace-drop`：
+    **独立 git worktree 隔离**。实测建 4.1 秒 / 28 MB。
+    起因：执行方在主仓库改，`git diff` 分不清谁改的，**越界检查直接失效**。
+  - **增** `budget`：turn ≤15 / token ≤50k，超 80% 警告（5），超上限停（9）。
+    起因：一个会话跑了 **222 次工具调用**，一处没拦。
+  - **增** 两振出局（在 `workspace-check` 里）：同一类错误两次 → 提示丢弃整个工作区。
+  - **修** 缺 `import time`（worktree 计时用了 `time.time()`）
+  - **修** 三处把中文全角引号 `""` 写进了 Python 字符串字面量，导致语法错误
+  - **查** 主流方案后确认两条判断是对的：① 大多数任务不需要多 agent
+    ② 人在**固定检查点**介入，不是全程介入
 - v1.7 (2026-12-06)：**按「全流程自主」重构**。
   用户目标：「下发任务后 agent 自主控制另一个 agent 执行，**全流程只要最后做完了才交人**，
   做不了的**跳过留档**」。

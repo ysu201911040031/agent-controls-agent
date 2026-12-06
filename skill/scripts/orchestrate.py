@@ -27,6 +27,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -1828,6 +1829,273 @@ def cmd_unskip(a) -> int:
     return die(4, f"[拒绝] 跳过清单里没有 {a.item!r}")
 
 
+def cmd_workspace(a) -> int:
+    """
+    给一个节点开**独立的 git worktree**。
+
+    为什么必须隔离（2026-12-06 实测教训）：
+      执行方直接在主仓库改，导致 `git status` 里既有"它改的"也有"别人改的"，
+      验收时 `git diff` 分不清谁改了什么 —— **整个越界检查失效**。
+
+    主流方案（Composio Agent Orchestrator / Orca / ZeroLabs）都用同一招：
+      每个 agent 一个独立 worktree + 独立分支，失败就整条丢掉。
+
+    实测代价（本机）：建 4.1 秒 / 占 28 MB（共享 .git 对象库，不复制）。
+    """
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+
+    repo = a.repo
+    if not repo or not Path(repo).is_dir():
+        return die(2, f"[拒绝] --repo 不是有效目录：{repo}")
+
+    # 基线必须干净（否则隔离没意义 —— 分不清是隔离前的脏还是隔离后的改动）
+    r = subprocess.run(["git", "-C", repo, "status", "--porcelain"],
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace")
+    dirty = [x for x in (r.stdout or "").splitlines() if x.strip()]
+    if dirty and not a.allow_dirty:
+        return die(5,
+                   f"[拒绝] 主仓库有 {len(dirty)} 项未提交改动，不能开隔离工作区。",
+                   "       隔离的前提是基线干净，否则分不清哪些是隔离前的脏。",
+                   "       先提交/回退，或加 --allow-dirty 并在报告里写明基线状态。")
+    baseline = {
+        "dirty_count": len(dirty),
+        "dirty_files": [x[3:] for x in dirty][:20],
+        "head": subprocess.run(["git", "-C", repo, "rev-parse", "--short", "HEAD"],
+                               capture_output=True, text=True).stdout.strip(),
+        "branch": subprocess.run(["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"],
+                                 capture_output=True, text=True).stdout.strip(),
+    }
+
+    wt = Path(a.path) if a.path else (Path(repo).parent / f".wt-{a.node}")
+    if wt.exists():
+        if not a.force:
+            return die(6, f"[拒绝] 工作区已存在：{wt}",
+                       "       要重建加 --force。")
+        subprocess.run(["git", "-C", repo, "worktree", "remove", "--force", str(wt)],
+                       capture_output=True, text=True)
+
+    base_ref = a.base_ref or "HEAD"
+    cmd = ["git", "-C", repo, "worktree", "add"]
+    if a.branch:
+        cmd += ["-b", a.branch, str(wt), base_ref]
+    else:
+        cmd += ["--detach", str(wt), base_ref]
+    t0 = time.time()
+    rr = subprocess.run(cmd, capture_output=True, text=True,
+                        encoding="utf-8", errors="replace")
+    cost = time.time() - t0
+    if rr.returncode != 0:
+        return die(7, f"[拒绝] worktree 建失败（exit={rr.returncode}）",
+                   (rr.stdout + rr.stderr)[:400])
+
+    n["workspace"] = {
+        "path": str(wt), "repo": repo, "branch": a.branch or None,
+        "base_ref": base_ref, "created_at": now(),
+        "baseline": baseline,
+    }
+    jsave(STATE, d)
+
+    print(f"OK  已开隔离工作区 [{a.node}]")
+    print(f"    路径 {wt}")
+    print(f"    分支 {a.branch or '(detached)'}　基线 {baseline['head']}")
+    print(f"    基线未提交 {baseline['dirty_count']} 项"
+          + ("（--allow-dirty 已放行，报告里必须写明）" if baseline['dirty_count'] else ""))
+    print(f"    耗时 {cost:.1f} 秒")
+    print()
+    print("下一步：派单时把**这个路径**给执行方，让它只在这里改。")
+    print("        它改完用 workspace-check 过闸，过了才 merge。")
+    return 0
+
+
+def cmd_workspace_check(a) -> int:
+    """
+    过了才允许 merge：越界检查 + 改动清单 + 失败计数（两振出局）。
+
+    Strike 1：编译/测试失败 → 把错误回给同一个 worker 定向重试
+    Strike 2：**同一类错误连续两次** → 丢弃整个 worktree，不再试第三次
+
+    这条来自 ZeroLabs 的 2-Strike Triage Rule，理由：
+      第三次几乎必然还是失败，而每次重试都在烧 token。
+    """
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+    ws = n.get("workspace")
+    if not ws:
+        return die(4, f"[拒绝] {a.node} 还没开隔离工作区（先 workspace）")
+
+    wt = Path(ws["path"])
+    if not wt.is_dir():
+        return die(4, f"[拒绝] 工作区不存在：{wt}")
+
+    # ① 改动清单
+    r = subprocess.run(["git", "-C", str(wt), "status", "--porcelain"],
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace")
+    changed = [x[3:].strip() for x in (r.stdout or "").splitlines() if x.strip()]
+
+    print(f"# 工作区检查 · {a.node}")
+    print(f"路径 {wt}\n")
+
+    if not changed:
+        print("工作区没有任何改动。")
+        print("要么还没动手，要么改到别处去了 —— 两者都要回报。")
+        return 0
+
+    print(f"改动 {len(changed)} 个文件：")
+    for c in changed:
+        print(f"  M {c}")
+
+    # ② 越界检查（核心）
+    allowed = [p.replace("\\", "/") for p in (n.get("allowed_paths") or [])]
+    outside = []
+    for c in changed:
+        cn = c.replace("\\", "/")
+        if not any(cn == ap or cn.endswith("/" + ap) or ap in cn or cn in ap
+                   for ap in allowed):
+            outside.append(c)
+
+    print()
+    if outside:
+        print(f"✗ 越界 {len(outside)} 个文件（不在 allowed_paths 里）：")
+        for o in outside:
+            print(f"  ! {o}")
+        print()
+        print("判定：**不合格。** 越界不是「提醒」，是直接拒。")
+        print("处理：这些改动必须撤回；要改就 contract-extend 补路径。")
+
+        # 失败计数（两振出局）
+        fail = n.setdefault("ws_failures", [])
+        fail.append({"at": now(), "kind": "out-of-scope",
+                     "files": outside[:10]})
+        jsave(STATE, d)
+        if len(fail) >= 2:
+            print()
+            print(f"⚠ **两次失败（Strike 2）** —— 按 2-Strike 规则不再重试。")
+            print(f"   请丢弃整个工作区：")
+            print(f"     git -C {ws['repo']} worktree remove --force {wt}")
+            print(f"   然后重开一个干净工作区，或跳过这件（skip）。")
+        return 8
+
+    print("✓ 无越界，改动全部在 allowed_paths 内。")
+
+    # ③ 源码改动提醒：必须附编译证据
+    src = [c for c in changed
+           if re.search(r"\.(cpp|h|hpp|c|cc|ui|qss|pro|pri|py)$", c, re.I)]
+    if src:
+        print()
+        print(f"注意：{len(src)} 个是源码/工程文件，**合并前必须有编译证据**：")
+        print("  · error 计数 = 0")
+        print("  · 日志里有目标模块的编译行")
+        print("  · exe 时间晚于源码改动时间")
+
+    print()
+    print("过了。可以 merge：")
+    print(f"  git -C {ws['repo']} merge --squash <分支>"
+          if ws.get("branch") else
+          f"  （detached，请先 git -C {wt} checkout -b <分支> 再 merge）")
+    return 0
+
+
+def cmd_workspace_drop(a) -> int:
+    """丢弃整个工作区（Strike 2 时用）。**改动全部消失**，这是"可回退"的终极形式。"""
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+    ws = n.get("workspace")
+    if not ws:
+        return die(4, f"[拒绝] {a.node} 没有工作区")
+
+    wt, repo = Path(ws["path"]), ws["repo"]
+    r = subprocess.run(["git", "-C", repo, "status", "--porcelain"],
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace")
+    changed = len([x for x in (r.stdout or "").splitlines() if x.strip()])
+
+    if not a.force:
+        return die(5,
+                   f"[拒绝] 这会丢弃 {wt} 里**全部未提交改动**。",
+                   "       确认丢弃加 --force。",
+                   "       （这是不可逆的 —— 也是自批必须写 --revert 的原因）")
+
+    subprocess.run(["git", "-C", repo, "worktree", "remove", "--force", str(wt)],
+                   capture_output=True, text=True)
+    subprocess.run(["git", "-C", repo, "worktree", "prune"],
+                   capture_output=True, text=True)
+    n.pop("workspace", None)
+    n.pop("ws_failures", None)
+    jsave(STATE, d)
+
+    print(f"OK  已丢弃工作区 {wt}")
+    print(f"    （丢弃前有 {changed} 项改动，已随工作区一起消失）")
+    return 0
+
+
+def cmd_budget(a) -> int:
+    """
+    记录/检查**turn 与 token 预算**。
+
+    为什么必须有（2026-12-06 实测）：
+      一个会话跑了 **222 次工具调用**，我没有一处会拦。
+      主流做法是 turn 上限 10~15、token 上限 50k，超了触发 circuit breaker。
+      业界一句话：**"多智能体系统的失控不是质量事故，是账单事故。"**
+
+    这里不做自动中断（工具拿不到 runtime 的 token 计数），
+    而是提供**记账 + 判据**：超了就明确告诉你该停。
+    """
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+
+    TURN_LIMIT = a.turn_limit or 15
+    TOKEN_LIMIT = a.token_limit or 50000
+
+    b = n.setdefault("budget", {"turns": 0, "tokens": 0, "history": []})
+
+    if a.add_turns or a.add_tokens:
+        b["turns"] += int(a.add_turns or 0)
+        b["tokens"] += int(a.add_tokens or 0)
+        b["history"].append({"at": now(), "turns": a.add_turns,
+                             "tokens": a.add_tokens, "note": a.note or ""})
+        jsave(STATE, d)
+
+    pct_t = b["turns"] / TURN_LIMIT * 100 if TURN_LIMIT else 0
+    pct_k = b["tokens"] / TOKEN_LIMIT * 100 if TOKEN_LIMIT else 0
+
+    print(f"# 预算 · {a.node}\n")
+    print(f"  turn  {b['turns']:>6} / {TURN_LIMIT}　{pct_t:>5.0f}%")
+    print(f"  token {b['tokens']:>6} / {TOKEN_LIMIT}　{pct_k:>5.0f}%")
+
+    over = []
+    if b["turns"] > TURN_LIMIT:
+        over.append("turn")
+    if b["tokens"] > TOKEN_LIMIT:
+        over.append("token")
+
+    if over:
+        print()
+        print(f"✗ **超出预算：{', '.join(over)}**")
+        print(f"  触发 circuit breaker —— 按主流做法应该**立刻停**，")
+        print("  而不是「再试一次」。")
+        print(f"  两条出路：① 跳过这件（skip）② 拆子代理分担")
+        return 9
+
+    if pct_t > 80 or pct_k > 80:
+        print()
+        print(f"⚠ 已用超过 80%，接近上限。**不要再开新工作**，准备收口。")
+        return 5
+    print()
+    print("✓ 在预算内。")
+    return 0
+
+
 def cmd_contract_show(a) -> int:
     d = jload(STATE, {"nodes": {}})
     n = d.get("nodes", {}).get(a.node)
@@ -2270,6 +2538,37 @@ def main() -> int:
     p.add_argument("--item", required=True)
     p.add_argument("--note", default=None)
     p.set_defaults(fn=cmd_unskip)
+
+    p = sub.add_parser("workspace",
+                       help="开独立 git worktree（防止和主仓库的改动混在一起）")
+    p.add_argument("node")
+    p.add_argument("--repo", required=True, help="主仓库路径")
+    p.add_argument("--path", default=None, help="工作区路径，默认 <repo父>/.wt-<node>")
+    p.add_argument("--branch", default=None, help="分支名，不给则 detached")
+    p.add_argument("--base-ref", dest="base_ref", default="HEAD")
+    p.add_argument("--allow-dirty", dest="allow_dirty", action="store_true",
+                   help="基线有未提交改动时也放行（报告里必须写明）")
+    p.add_argument("--force", action="store_true", help="重建已存在的工作区")
+    p.set_defaults(fn=cmd_workspace)
+
+    p = sub.add_parser("workspace-check",
+                       help="过闸：越界检查 + 改动清单（两次失败则丢工作区）")
+    p.add_argument("node")
+    p.set_defaults(fn=cmd_workspace_check)
+
+    p = sub.add_parser("workspace-drop", help="丢弃整个工作区（Strike 2 用）")
+    p.add_argument("node")
+    p.add_argument("--force", action="store_true", help="确认丢弃全部改动")
+    p.set_defaults(fn=cmd_workspace_drop)
+
+    p = sub.add_parser("budget", help="记录/检查 turn 与 token 预算")
+    p.add_argument("node")
+    p.add_argument("--add-turns", dest="add_turns", type=int, default=0)
+    p.add_argument("--add-tokens", dest="add_tokens", type=int, default=0)
+    p.add_argument("--turn-limit", dest="turn_limit", type=int, default=15)
+    p.add_argument("--token-limit", dest="token_limit", type=int, default=50000)
+    p.add_argument("--note", default=None)
+    p.set_defaults(fn=cmd_budget)
 
     a = ap.parse_args()
     return a.fn(a)
