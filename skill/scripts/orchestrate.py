@@ -1377,8 +1377,10 @@ def cmd_contract_active(a) -> int:
     n["confirmed_at"] = now()
     n["confirmed_by"] = approver
     n["self_approved"] = self_approved
+    # 档位：批准时一并确定。没显式给就用默认 checkpoint。
+    n["mode"] = a.mode or MODE_DEFAULT
     entry = {"at": now(), "action": "active", "by": approver,
-             "self_approved": self_approved}
+             "self_approved": self_approved, "mode": n["mode"]}
     if self_approved:
         entry["why"] = a.why
         entry["risk"] = a.risk
@@ -1987,7 +1989,11 @@ def cmd_workspace_check(a) -> int:
         fail.append({"at": now(), "kind": "out-of-scope",
                      "files": outside[:10]})
         jsave(STATE, d)
-        if len(fail) >= 2:
+        # 按档位决定要不要出声（auto 档不出声，但记录照样留）
+        if should_bother(n, "oob"):
+            print()
+            print(f"⚠ 按当前档位（{MODES[_mode_of(n)]['label']}）**需要人看**。")
+        if len(fail) >= 2 and should_bother(n, "fail2"):
             print()
             print(f"⚠ **两次失败（Strike 2）** —— 按 2-Strike 规则不再重试。")
             print(f"   请丢弃整个工作区：")
@@ -2882,6 +2888,26 @@ def cmd_dispatch_note(a) -> int:
 
     L.append("---")
     L.append("")
+    m = MODES[_mode_of(n)]
+    L.append(f"## 【自主档位：{m['label']}（{_mode_of(n)}）】")
+    L.append("")
+    L.append(f"- 谁决定下一步做什么：{m['who_decides_next']}")
+    L.append(f"- 谁决定这算不算做完：{m['who_judges_done']}")
+    L.append(f"- 谁决定失败怎么办：  {m['who_handles_fail']}")
+    L.append("")
+    L.append("**什么时候允许出声打扰人（其余一律自己决定）：**")
+    L.append("")
+    for k, lab in [("irreversible", "真不可逆（删数据/停服/花钱/对外发）"),
+                   ("fail2", "同一件事失败 2 次"),
+                   ("oob", "越界（改了契约外文件）"),
+                   ("plan", "计划要批准"),
+                   ("each_task", "每个子任务开始前")]:
+        mark = "**会**" if should_bother(n, k) else "不会"
+        L.append(f"- {lab}：{mark}")
+    L.append("- 进度汇报：**永远不会**（三档都一样）")
+    L.append("")
+    L.append("---")
+    L.append("")
     L.append("## 【打扰纪律 · 学 autoloop】")
     L.append("")
     L.append("**平时不打扰。只有这四类事发卡片：**")
@@ -2914,6 +2940,148 @@ def cmd_dispatch_note(a) -> int:
               ])))
     else:
         print(out)
+    return 0
+
+
+# ────────────────────────────────────────────── 自主档位（三档）
+#
+# 用户 2026-12-06 原话：
+#   「应该分档：比如自动挡，关键节点人控制档，完全人定方向档」
+#
+# 三档的实质差别**只有一张表**：什么时候允许打扰人。
+#
+# 为什么不做成三个命令：命令要人记得敲。做成一档参数，存在 state.json 里，
+# 后续每个动作自己判断"这次该不该出声"。
+
+MODES = {
+    "auto": {
+        "label": "自动档",
+        "who_decides_next": "agent",
+        "who_judges_done": "agent",
+        "who_handles_fail": "agent",
+        "bother": ["irreversible"],          # 只有真不可逆才出声
+    },
+    "checkpoint": {
+        "label": "关键节点档",
+        "who_decides_next": "agent",
+        "who_judges_done": "agent + 人复核",
+        "who_handles_fail": "人",
+        "bother": ["irreversible", "fail2", "oob", "plan"],
+    },
+    "manual": {
+        "label": "全人定档",
+        "who_decides_next": "人",
+        "who_judges_done": "人",
+        "who_handles_fail": "人",
+        "bother": ["irreversible", "fail2", "oob", "plan", "each_task"],
+    },
+}
+
+MODE_DEFAULT = "checkpoint"
+
+
+def _mode_of(n: dict) -> str:
+    return n.get("mode") or MODE_DEFAULT
+
+
+def should_bother(n: dict, kind: str) -> bool:
+    """
+    这次该不该「出声」打扰人。
+
+    kind 取值（对应三档判据表）：
+      irreversible  真不可逆（删数据/停服/花钱/对外发）—— **三档都要出声**
+      fail2         同一件事失败 2 次                      —— checkpoint / manual
+      oob           越界（改了契约外文件）                  —— checkpoint / manual
+      plan          计划要批准                              —— checkpoint / manual
+      each_task     每个子任务                              —— 只有 manual
+
+    **进度汇报（progress）永远不出声** —— 三档都一样。
+    这是 autoloop「平时不烦你」的核心。
+    """
+    if kind == "progress":
+        return False
+    return kind in MODES[_mode_of(n)]["bother"]
+
+
+def say(n: dict, kind: str, msg: str) -> None:
+    """
+    按档位决定说不说。该说就打，不该说就**一个字都不打**。
+
+    不打不是丢弃 —— 消息仍然应该进 LOG.md（那是档案，不是打扰）。
+    这里只控制**屏幕上的出声**。
+    """
+    if should_bother(n, kind):
+        print()
+        print(f"〔{MODES[_mode_of(n)]['label']}〕{msg}")
+
+
+def cmd_mode(a) -> int:
+    """
+    看/改某个节点的自主档位。
+
+    三档的实质差别**只有一张表**：什么时候允许打扰人。
+
+    | 什么时候出声 | auto | checkpoint | manual |
+    |---|:---:|:---:|:---:|
+    | 真不可逆（删/停/花钱/对外发） | ✅ | ✅ | ✅ |
+    | 同一件事失败 2 次 | ❌ | ✅ | ✅ |
+    | 越界（改契约外文件） | ❌ | ✅ | ✅ |
+    | 计划要批准 | ❌ | ✅ | ✅ |
+    | 每个子任务确认 | ❌ | ❌ | ✅ |
+    | **进度汇报** | ❌ | ❌ | ❌ |
+
+    最后一行是重点：**三档都不该用「进度汇报」打扰人。**
+    上轮 31 次提问，约 4 次真需要选择，累计等了 10.33 小时。
+    """
+    d = jload(STATE, {"nodes": {}})
+    n = d.get("nodes", {}).get(a.node)
+    if not n:
+        return die(3, f"[拒绝] 没有节点 {a.node!r}")
+
+    if a.set:
+        if a.set not in MODES:
+            return die(2, f"[拒绝] --set 只能是 {', '.join(MODES)}")
+        old = _mode_of(n)
+        n["mode"] = a.set
+        n.setdefault("mode_log", []).append(
+            {"at": now(), "from": old, "to": a.set, "why": a.why or ""})
+        jsave(STATE, d)
+        print(f"OK  [{a.node}] 档位 {old} → **{a.set}**（{MODES[a.set]['label']}）")
+        if a.why:
+            print(f"    理由：{a.why}")
+        print()
+        cur = _mode_of(n)
+    else:
+        cur = _mode_of(n)
+
+    m = MODES[cur]
+    print(f"# {a.node} 自主档位：**{m['label']}**（{cur}）\n")
+    print(f"  谁决定下一步做什么：{m['who_decides_next']}")
+    print(f"  谁决定这算不算做完：{m['who_judges_done']}")
+    print(f"  谁决定失败怎么办：  {m['who_handles_fail']}")
+    print()
+    print("## 什么时候会出声打扰人\n")
+    print("| 情形 | 会不会出声 |")
+    print("|---|---|")
+    labels = {
+        "irreversible": "真不可逆（删数据/停服/花钱/对外发）",
+        "fail2": "同一件事失败 2 次",
+        "oob": "越界（改了契约外文件）",
+        "plan": "计划要批准",
+        "each_task": "每个子任务开始前",
+        "progress": "进度汇报",
+    }
+    for k, lab in labels.items():
+        mark = "**会**" if should_bother(n, k) else "不会"
+        print(f"| {lab} | {mark} |")
+    print()
+    if cur == "auto":
+        print("⚠ 自动档最容易出的事：**删错了没人拦**。")
+        print("  靠的是 `--revert` 和 worktree-drop 能整条丢弃。")
+    elif cur == "checkpoint":
+        print("✓ 推荐。既不会什么都问，也不会在不可逆时没人管。")
+    else:
+        print("⚠ 全人定档会很慢。只在「这一步错了代价很大且不好回退」时用。")
     return 0
 
 
@@ -3356,6 +3524,11 @@ def main() -> int:
                    help="用户批准")
     p.add_argument("--by-agent", dest="by_agent", default=None,
                    help="Agent 自批（必须同时给 --why 和 --risk）")
+    p.add_argument("--mode", default="checkpoint",
+                   choices=["auto", "checkpoint", "manual"],
+                   help="自主档位：auto=只在不可逆时打扰 / "
+                        "checkpoint=关键节点停下 / manual=每一步都等 "
+                        "（默认 checkpoint）")
     p.add_argument("--why", default=None, help="自批理由（为什么该我批）")
     p.add_argument("--risk", default=None, help="自批风险评估（最坏会怎样）")
     p.add_argument("--revert", default=None,
@@ -3584,6 +3757,13 @@ def main() -> int:
     p.add_argument("node")
     p.add_argument("--write", default=None, help="写到文件；不给则打到屏幕")
     p.set_defaults(fn=cmd_dispatch_note)
+
+    p = sub.add_parser("mode",
+                       help="看/改自主档位：auto / checkpoint / manual")
+    p.add_argument("node")
+    p.add_argument("--set", default=None, choices=["auto", "checkpoint", "manual"])
+    p.add_argument("--why", default=None, help="改档位的理由")
+    p.set_defaults(fn=cmd_mode)
 
     a = ap.parse_args()
     return a.fn(a)

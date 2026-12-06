@@ -99,7 +99,42 @@ draft ──▶ review ──批准──▶ active
 **唯一保留的硬闸门**：**真不可逆**（`push --force` / `reset --hard` / `drop table`）
 → **exit=8，必须人批**。
 
-### 3 **驳回是正常流转，不是失败**
+### 3 **自主档位三档：差别只有「什么时候允许打扰人」**
+
+```bash
+python scripts/orchestrate.py contract-active <节点> --by-user --mode checkpoint
+python scripts/orchestrate.py mode <节点>                  # 看当前档位
+python scripts/orchestrate.py mode <节点> --set auto --why "..."
+```
+
+| 什么时候出声 | **auto** 自动档 | **checkpoint** 关键节点档 | **manual** 全人定档 |
+|---|:---:|:---:|:---:|
+| 真不可逆（删数据/停服/花钱/对外发） | ✅ | ✅ | ✅ |
+| 同一件事失败 2 次 | ❌ | ✅ | ✅ |
+| 越界（改了契约外文件） | ❌ | ✅ | ✅ |
+| 计划要批准 | ❌ | ✅ | ✅ |
+| 每个子任务开始前 | ❌ | ❌ | ✅ |
+| **进度汇报** | ❌ | ❌ | ❌ |
+
+**最后一行是重点：三档都不该用「进度汇报」打扰人。**
+
+> 上轮 **31 次提问**，约 4 次真需要选择，**累计等了 10.33 小时**。
+> 报告进度不该做成阻塞式提问。
+
+**三档的实质差别**（不是形式差别）：
+
+| | 谁决定下一步 | 谁决定算不算做完 | 谁决定失败怎么办 |
+|---|---|---|---|
+| **auto** | Agent | Agent（按契约判据） | Agent（重试/跳过） |
+| **checkpoint** | Agent | Agent + 人复核 | **人** |
+| **manual** | **人** | **人** | **人** |
+
+**默认 `checkpoint`** —— 既不会什么都问，也不会在不可逆时没人管。
+
+`auto` 最容易出的事是**删错了没人拦**，靠的是 `--revert` 和 `workspace-drop`
+能整条丢弃。
+
+### 4 **驳回是正常流转，不是失败**
 
 ```bash
 python scripts/orchestrate.py contract-reject <节点> \
@@ -129,7 +164,7 @@ python scripts/orchestrate.py contract-reject <节点> \
 
 **驳回 3 次会提示**：说明起草有系统性问题，该重想而不是继续改。
 
-### 4 做不了的**跳过留档**，不要停下等人
+### 5 做不了的**跳过留档**，不要停下等人
 
 ```bash
 python scripts/orchestrate.py skip <节点> --item "btn_x" \
@@ -153,7 +188,7 @@ python scripts/orchestrate.py unskip <节点> --item "btn_x"   # 后续做掉了
 **跳过 ≠ 失败。跳过 = 记一笔、继续做下一件。**
 收工时 `work-check` 会把它们列进未闭环清单。
 
-### 5 动手前开**独立 worktree**，别在主仓库改
+### 6 动手前开**独立 worktree**，别在主仓库改
 
 ```bash
 python scripts/orchestrate.py workspace <节点> --repo <主仓库> --allow-dirty
@@ -183,7 +218,7 @@ python scripts/orchestrate.py workspace-check <节点>
 python scripts/orchestrate.py workspace-drop <节点> --force
 ```
 
-### 6 **两振出局**：同一类错误两次就丢分支，别试第三次
+### 7 **两振出局**：同一类错误两次就丢分支，别试第三次
 
 来自 ZeroLabs 的 2-Strike Triage Rule：
 
@@ -194,7 +229,7 @@ python scripts/orchestrate.py workspace-drop <节点> --force
 
 **理由**：第三次几乎必然还是失败，而每次重试都在烧 token。
 
-### 7 预算硬上限：**turn ≤15 / token ≤50k**，且**自动记账**
+### 8 预算硬上限：**turn ≤15 / token ≤50k**，且**自动记账**
 
 ```bash
 python scripts/orchestrate.py budget <节点>            # 只看，通常不用手填
@@ -227,7 +262,7 @@ python scripts/orchestrate.py budget <节点>            # 只看，通常不用
 **为什么必须有硬上限**：业界一句话 ——
 **「多智能体系统的失控不是质量事故，是账单事故。」**
 
-### 8 派单里必须带「工具用法」，且**按契约内容自动生成**
+### 9 派单里必须带「工具用法」，且**按契约内容自动生成**
 
 ```bash
 python scripts/orchestrate.py dispatch-note <节点> --write r3-note.md
@@ -263,7 +298,7 @@ python scripts/orchestrate.py dispatch-note <节点> --write r3-note.md
 > 上轮有 **31 次提问**，其中约 4 次真需要选择，**累计等了 10.33 小时**。
 > **进度汇报不该做成阻塞式提问。**
 
-### 9 回收必须交**结构化回收单**，不收散文
+### 10 回收必须交**结构化回收单**，不收散文
 
 ```bash
 python scripts/orchestrate.py receipt <节点> --file receipt.json
@@ -292,7 +327,7 @@ python scripts/orchestrate.py receipt-schema      # 看模板
 
 **联动**：`not_done` 自动转成跳过留档；`budget` 自动记进预算。
 
-### 10 检查点：可回滚，且基线的永远不会被裁掉
+### 11 检查点：可回滚，且基线的永远不会被裁掉
 
 ```bash
 python scripts/orchestrate.py checkpoint <节点> --label base --note "契约批准后"
@@ -310,7 +345,7 @@ python scripts/orchestrate.py rollback <节点> --to base --force
 > 为什么不合并成一件事：元数据回滚和文件回滚是两种风险，
 > 混在一起会让人不敢用。
 
-### 11 状态分三层，执行方不能直接改正式
+### 12 状态分三层，执行方不能直接改正式
 
 | 层 | 谁能写 | 内容 |
 |---|---|---|
@@ -330,7 +365,7 @@ python scripts/orchestrate.py adopt <节点> --id P1
 **但为了不卡死**，`propose --auto-adopt` 可当场采纳，条件是：
 只增路径 / 写清 `--why` / **不含删除**（含删除 → exit=8 必须人工采纳）。
 
-### 12 条款分三档，不是一律"不许"
+### 13 条款分三档，不是一律"不许"
 
 | 档 | 违反后果 | 判据 |
 |---|---|---|
@@ -340,7 +375,7 @@ python scripts/orchestrate.py adopt <节点> --id P1
 
 **全都硬** → 执行方遇到例外只能偷偷违反；**全都软** → 等于没约束。
 
-### 13 违反🟡条款：三条证据 + 多方商讨 + **验收才算数**
+### 14 违反🟡条款：三条证据 + 多方商讨 + **验收才算数**
 
 三条证据（缺一条按🔴算违规）：
 1. `reasons` — 为什么必须违反（不许"我觉得更好"）
@@ -352,7 +387,7 @@ python scripts/orchestrate.py adopt <节点> --id P1
 
 **登记 ≠ 批准**：登记只是"我说了"，审核方验收才是"允许"。
 
-### 14 分数不是排行榜，是**授权阈值**
+### 15 分数不是排行榜，是**授权阈值**
 
 | 分数 | 后果 |
 |---|---|
@@ -363,7 +398,7 @@ python scripts/orchestrate.py adopt <节点> --id P1
 
 **没有后果的扣分是装饰。** 所以分数必须接进派单闸门。
 
-### 15 先拆子代理，再考虑新开会话
+### 16 先拆子代理，再考虑新开会话
 
 ```
 任务太大 → 先拆子代理（每个 5~10 步）
@@ -373,7 +408,7 @@ python scripts/orchestrate.py adopt <节点> --id P1
 
 **拆比新开便宜约 3 倍。** "装不下"可以拆，"该忘掉"才必须新开。
 
-### 16 **同一轮内允许增补路径，不允许删减**
+### 17 **同一轮内允许增补路径，不允许删减**
 
 执行方动手后常发现契约漏了文件 —— 改 `.cpp` 删了槽，必然要动 `.h` 声明。
 这时如果要求"改契约 → 重新走 draft→review→active"，**整轮会卡死**。
@@ -397,7 +432,7 @@ python scripts/orchestrate.py contract-extend <节点> \
 
 **换轮（只读 → 改代码）仍然必须用户重新批准** —— 那是风险等级跃变。
 
-### 17 **动手前先建工作目录**（六个固定子目录）
+### 18 **动手前先建工作目录**（六个固定子目录）
 
 ```bash
 python scripts/orchestrate.py work-init <节点名>
@@ -431,7 +466,7 @@ python scripts/orchestrate.py work-check <节点名>
 > **一个设计取舍**：目录里放**人看的**，`state.json` 里放**机器判的**。
 > 写入时双向生成，不让人手抄 —— 否则两处真相一定不一致。
 
-### 18 **结论要自带可复现依据**（不靠"再派一个 agent 去核实"）
+### 19 **结论要自带可复现依据**（不靠"再派一个 agent 去核实"）
 
 ```bash
 python scripts/orchestrate.py claim <节点> \
