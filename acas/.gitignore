@@ -1,8 +1,0 @@
-﻿__pycache__/
-*.pyc
-*.bak
-state.json
-_node/
-
-# v2 封存（已并入 v3）
-_archive/v2-plugins-6/
