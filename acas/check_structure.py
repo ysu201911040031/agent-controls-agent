@@ -45,15 +45,22 @@ def main() -> int:
         mf = pdir / "manifest.json"
         fdir = pdir / "features"
 
-        # ① 总管
+        # ① 总管（四要素）
         if not sm.exists():
             fail(f"{pdir.name}: 缺 SKILL.md（总管）")
             continue
         st = sm.read_text(encoding="utf-8")
-        if "缺失时" not in st:
-            fail(f"{pdir.name}: 总管没写降级路径")
-        if "路由表" not in st:
-            warn(f"{pdir.name}: 总管没写路由表")
+        miss = []
+        if "功能路由表" not in st:
+            miss.append("功能路由表")
+        if "怎么问（派单模板）" not in st:
+            miss.append("派单模板")
+        if "本包缺失时" not in st:
+            miss.append("降级路径")
+        if "功能清单" not in st:
+            miss.append("功能清单")
+        if miss:
+            fail(f"{pdir.name}: 总管缺 {miss}")
         if len(st.splitlines()) > 140:
             warn(f"{pdir.name}: 总管 {len(st.splitlines())} 行 > 140（可能又装多了）")
         gm += 1
