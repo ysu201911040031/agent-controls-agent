@@ -115,6 +115,7 @@ python scripts/orchestrate.py should-split <节点>
 
 | 主题 | 文件 | 一句话 |
 |---|---|---|
+| **α/Ω 递归自优化** | [alpha-omega-loop.md](references/alpha-omega-loop.md) | **先能测，再谈优化**：`score(G)` 五信号 + 停条件 + 三条防自欺约束 |
 | **真实任务实测数据** | [real-task-data.md](references/real-task-data.md) | **所有数字都是实测的**：轮均 17 步 / 单页 5-8 分钟 / page 宽 472px |
 | **六个开源项目读后结论** | [six-projects-verdict.md](references/six-projects-verdict.md) | 六个都没解决「它说做完了我怎么知道真假」 |
 | **OS 项目的教训** | [lessons-from-os-projects.md](references/lessons-from-os-projects.md) | |
