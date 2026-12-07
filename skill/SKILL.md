@@ -88,11 +88,11 @@ python scripts/orchestrate.py should-split <节点>
 |---|---|---|
 | **下一手归谁** | [owner-next-step.md](references/owner-next-step.md) | 三值 `agent`/`human`/`setup`，接进两处硬闸门 |
 | **结构化回收单** | [structured-receipt.md](references/structured-receipt.md) | 不收散文；写错只重写那一段，绝不重做业务 |
-| **预算硬上限** | [budget-limit.md](references/budget-limit.md) | turn ≤15 / token ≤50k，自动记账 |
+| **预算硬上限** | [budget-limit.md](references/budget-limit.md) | turn ≤15 / **token ≤200 万**（按实测改过），自动记账 |
 | **跳过留档** | [skip-and-record.md](references/skip-and-record.md) | 做不了就 skip，不要停下等人 |
 | **两振出局** | [two-strikes.md](references/two-strikes.md) | 同类错误两次就丢分支 |
 | **派单工具用法** | [dispatch-tool-usage.md](references/dispatch-tool-usage.md) | 按契约内容自动生成，不是手写 |
-| **证据落盘 / 重复熔断 / 长度闸门 / 提案闭环** | [mechanisms.md](references/mechanisms.md) | 四条机制的实现细节 |
+| **证据落盘 / 重复结论 / 同一命令重复 / 长度闸门 / 提案闭环** | [mechanisms.md](references/mechanisms.md) | 五条机制的实现细节 |
 
 ### 验收与回滚
 

@@ -258,6 +258,42 @@ def cmd_claim(a) -> int:
                        "       并在结论里写清这次比上次多证明了什么。",
                        "       如果就是重复：不用再登记，它已经在台账里了。")
 
+    # ⓪b 同一命令反复跑 —— **重复动作熔断**
+    #
+    # 为什么加（2026-12-07 从真实任务日志里量出来的）：
+    #   255 次工具调用里，**有 10 组「同一签名调用跑了 3-5 次」**
+    #   （同一段读 QSS 的 run_code 跑了 5 次，读同一个 .tmp 目录跑了 4-5 次）。
+    #
+    #   我原来的「两振出局」只管**同类错误**，不管**同一动作反复**。
+    #   反复跑同一命令的代价不是错误，是**白烧 token**
+    #   （真实任务输入 124 万 token，其中不少是重复读取）。
+    #
+    # 判据：同一条 --verify 命令（归一化后的 hash）在本节点已出现 ≥2 次 → 拒绝。
+    #   **不是警告是拒绝**，因为：
+    #     · 同一命令跑第 3 次，输出必然和第 1 次一样（除非文件变了）
+    #     · 如果文件真的变了，那就该在结论里写清「因为 X 变了所以重跑」
+    #       —— 这种情况用 --recheck 显式放行
+    def _cmd_sig(cmd: str) -> str:
+        c = re.sub(r"\s+", " ", (cmd or "").strip())
+        return hashlib.sha256(c.encode("utf-8")).hexdigest()[:16]
+
+    _cs = _cmd_sig(a.verify)
+    _same = [i for i, c in enumerate(claims, 1)
+             if c.get("verify_sig") == _cs
+             or (not c.get("verify_sig") and _cmd_sig(c.get("verify") or "") == _cs)]
+    if len(_same) >= 2 and not getattr(a, "recheck", False):
+        return die(2,
+                   f"[拒绝] 这条命令**已经跑过 {len(_same)} 次**"
+                   f"（第 {', '.join(map(str, _same))} 条）。",
+                   f"       命令：{a.verify[:96]}",
+                   "",
+                   "       为什么拦：同一命令第 3 次跑，输出必然和第 1 次一样。",
+                   "       反复跑同一命令不产生新证据，只烧 token。",
+                   "",
+                   "       如果**文件真的变了**（所以要看新输出）：",
+                   "         加 --recheck，并在 --text 里写清「因为 X 变了」。",
+                   "       如果只是想引用它：不用重新登记，前几条里已经有证据文件。")
+
     # ① 推测必须显式标注，不许混成事实
     if any(s in text for s in SPECULATIVE_MARKERS):
         if not a.as_speculation:
@@ -410,7 +446,7 @@ def cmd_claim(a) -> int:
             claims.append({
                 "at": now(), "text": text, "kind": "rejected",
                 "text_norm_hash": _nh,          # 重复检测用（被拒的也要算，防反复重试）
-                "verify": a.verify, "expect": a.expect or "",
+                "verify": a.verify, "verify_sig": _cs, "expect": a.expect or "",
                 "exit": code,
                 "evidence_file": rej_file,
                 "evidence_sha256": digest,
@@ -460,7 +496,7 @@ def cmd_claim(a) -> int:
     claims.append({
         "at": now(), "text": text, "kind": "fact",
         "text_norm_hash": _nh,
-        "verify": a.verify, "expect": a.expect or "",
+        "verify": a.verify, "verify_sig": _cs, "expect": a.expect or "",
         "exit": code,
         # 只存引用 + 指纹，**不存全文**
         "evidence_file": ok_file,
@@ -3034,7 +3070,19 @@ def cmd_contract_reject(a) -> int:
 #   turn 应该数"做了几件有产出的事"。
 
 TURN_LIMIT_DEFAULT = 15
-TOKEN_LIMIT_DEFAULT = 50000
+
+# token 上限：**按真实任务实测改过一次**
+#
+# 原来 50000。2026-12-07 从真实任务日志里量出来：
+#   一次 8 页签的 UI 重构，12 轮，**输入 1,235,577 / 输出 418,991**
+#   单轮最高 turn 8 = 371,424 输入
+#
+# 也就是说 50000 是**真实用量的 1/24** —— 它从来不会"差不多"，只会**立刻判定超限**。
+# 一个永远误报的闸门，等于没有闸门（和"靠人记得填的预算=没有预算"是同一个病）。
+#
+# 改成 200 万：比实测最大值（124 万）留 60% 余量，
+# 足够一个 20 轮的中型任务，又能在真有异常时报警。
+TOKEN_LIMIT_DEFAULT = 2_000_000
 
 
 def _tick(n: dict, kind: str, turns: int = 1, tokens: int = 0) -> None:
@@ -4494,6 +4542,8 @@ def main() -> int:
                    help="明确标成推测（含'可能/大概'等词时必需）")
     p.add_argument("--allow-nonzero", dest="allow_nonzero", action="store_true",
                    help="允许命令非 0 退出（如 grep 无匹配）")
+    p.add_argument("--recheck", action="store_true",
+                   help="同一命令已跑过 ≥2 次仍要重跑（文件真变了时才用）")
     p.set_defaults(fn=cmd_claim)
 
     p = sub.add_parser("claims", help="看某节点的结论台账")
@@ -4549,8 +4599,10 @@ def main() -> int:
     p.add_argument("node")
     p.add_argument("--add-turns", dest="add_turns", type=int, default=0)
     p.add_argument("--add-tokens", dest="add_tokens", type=int, default=0)
-    p.add_argument("--turn-limit", dest="turn_limit", type=int, default=15)
-    p.add_argument("--token-limit", dest="token_limit", type=int, default=50000)
+    # 默认 None → 用 TURN_LIMIT_DEFAULT / TOKEN_LIMIT_DEFAULT 常量
+    # （原来这里硬编码 15 / 50000，改了常量也不生效 —— 2026-12-07 踩过）
+    p.add_argument("--turn-limit", dest="turn_limit", type=int, default=None)
+    p.add_argument("--token-limit", dest="token_limit", type=int, default=None)
     p.add_argument("--note", default=None)
     p.set_defaults(fn=cmd_budget)
 
