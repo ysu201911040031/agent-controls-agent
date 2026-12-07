@@ -143,7 +143,8 @@ orchestrate.py owner <节点>
 4. 回收单被拒 ≥3 次 → human
 5. **契约不是 active → setup**（不是 human）
 6. 已有回收单 → human（活交上来了）
-7. 其它 → agent
+7. **有 `open` 提案 → human**（等你采纳）
+8. 其它 → agent
 
 **顺序的道理**：「推不动」要压过「还没开始」。
 一个 draft 但预算已超的节点，应该报 `human`（批了也没用），而不是 `setup`（让人以为批完就能跑）。
@@ -172,7 +173,9 @@ orchestrate.py owner <节点>
 |---|---|---|
 | **证据完整落盘** | `claim` 的输出**不截断**写入 `03-记录/evidence/NNN.txt`，state 只存引用 + sha256。被拒的也落盘（`NNN-rejected.txt`）| [mechanisms.md](references/mechanisms.md) |
 | **重复结论熔断** | 同一句话登记两次 → `exit=2`。判据是归一化（去空白 + 去标点）后的 hash，所以「改个空格」「加句号」都算重复 | 同上 |
-| **预算超限收口** | 超限时 `dispatch-note` 返回 `exit=10`，要求**交回收单而不是报错**（抄 CrewAI `max_iter` 的做法，保住已有成果）| 同上 |
+| **预算超限收口** | 超限时 `dispatch-note` 返回 `exit=6`，提示**交回收单而不是报错**（抄 CrewAI `max_iter` 的做法，保住已有成果）| 同上 |
+| **派单长度闸门** | 路径 >80 或总长 >12000 字符 → 拒绝。实测派单几乎恒定 1831 起，**不复制契约内容** | 同上 |
+| **提案闭环** | `open` 提案算 `human`（等采纳）；`adopt --reject` 是它的出口，不写理由会被拒 | 同上 |
 
 ## 核心概念（19 条，按重要性）
 

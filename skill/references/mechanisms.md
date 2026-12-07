@@ -34,6 +34,58 @@ Qt 场景里**编译错误 / grep 全仓结果经常几千行**，一截断，
 
 ---
 
+## 提案的闭环（`propose` / `adopt` / `adopt --reject`）
+
+**提案不是死字段** —— 它有一条完整的判断链：
+
+```
+propose          执行方说「这条路径我漏了」
+   ↓
+adopt            我采纳 → 写进 allowed_paths
+   ↓
+workspace-check  读 allowed_paths → 越界就 exit=8
+```
+
+`adopt` 里 `p.get("status") != "open"` 就拒绝 —— **这是它被用来做判断的地方**。
+
+### 补的两个缺口（2026-12-07）
+
+**① `owner` 不看 open 提案**
+
+原来 `derive_owner` 只看 `receipts`（活交上来了→human），**不看 `proposals`**。
+
+后果：执行方提了「这条路径我漏了」，`owner` 仍判 `agent` →
+它以为还能干，但那条路径不在 `allowed_paths` 里，
+**一动手就被 `workspace-check` 判越界，两振出局。**
+
+现在：有 `open` 提案 → `human`，并在 `owner` 输出里直接给 `adopt` 命令。
+
+**② `adopt` 没有出口**
+
+原来只有「采纳」，**没有「不采纳」这条路**。后果：
+
+| 现象 | 后果 |
+|---|---|
+| 提案永远停在 `open` | `owner` 永远 `human` |
+| 每次查状态都看到它 | 但没有任何办法让它消失 |
+
+这和 CrewAI 的 `Task.delegations` 是同一个病：**字段在，但没有让状态往前走的路。**
+
+现在加 `--reject`，且**必须写 `--why`**（≥6 字）：
+> 不写理由的拒绝，执行方下一轮还会再提一次。
+
+拒绝后 `status=rejected`，`rejected_why` 留在台账里，执行方下次 `layers` 能看到。
+
+### 已裁决的不能再动
+
+| 动作 | 结果 |
+|---|---|
+| 已 `rejected` 再 `adopt` | `exit=4` |
+| 已 `accepted` 再 `reject` | `exit=4` |
+| 多条提案，驳回一条还剩一条 | 仍 `human`（所有 open 都要裁决）|
+
+---
+
 ## 派单长度闸门（`dispatch-note`）
 
 **两个上限**：

@@ -294,7 +294,21 @@ put() = {...DEFAULTS, ...view.get(), ...fields}   # kernel/decide.ts:105-106
 > 读不出来，它就是死字段 —— 和 CrewAI 的 `Task.delegations` 一样。
 
 **我的自查结果**（诚实）：`mode`、`receipt_repairs`、`depth`、`budget` 都有效。
-但 `proposals`（三层状态）**目前没有任何一处代码读它来判断** ——
-`adopt` 是人工调用，不是自动判断。
 
-**这是我最像它们的地方。** 记下来。
+> **⚠️ 一条我后来纠正的错判（2026-12-07）**：
+> 我先在这里写过「`proposals` 没有任何一处代码读它来判断 —— 这是我最像它们的地方」。
+> **那是错的。** 我只 `grep` 了 `proposals` 这个词就下结论，
+> 而实际的判断链是完整的：
+>
+> ```
+> propose → adopt（读 status != "open" 就拒绝）→ allowed_paths → workspace-check
+> ```
+>
+> **`adopt` 真的在读它做判断。** 它和 `Task.delegations` 不是同一类问题。
+>
+> 真正的缺口是**另一半**：`owner` 不看 open 提案（提案会悬着），
+> 且 `adopt` 只有「采纳」没有「拒绝」这条路。
+> 这两件已补（见 `mechanisms.md`「提案的闭环」）。
+>
+> **教训**：判断「某字段有没有被用来做决定」，不能只 grep 字段名，
+> 要顺着它**写到的地方**往下追一层。这和我批评它们的是同一个错。

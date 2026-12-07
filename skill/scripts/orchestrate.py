@@ -2888,7 +2888,16 @@ def cmd_propose(a) -> int:
 
 
 def cmd_adopt(a) -> int:
-    """采纳一个提案，才真正进正式状态。"""
+    """
+    采纳一个提案，才真正进正式状态。
+
+    `--reject` 给提案一个**出口**（2026-12-07 加）：
+      原来只有 adopt，没有"不采纳"这条路。后果：
+        · 提案永远停在 open
+        · owner 一直判 human
+        · 每次查状态都看到它，但没有任何办法让它消失
+      这和 CrewAI 的 `Task.delegations` 一样 —— 字段在，但**没有让状态往前走的路**。
+    """
     d = jload(STATE, {"nodes": {}})
     n = d.get("nodes", {}).get(a.node)
     if not n:
@@ -2899,6 +2908,28 @@ def cmd_adopt(a) -> int:
         return die(4, f"[拒绝] 没有提案 {a.id!r}")
     if p.get("status") != "open":
         return die(4, f"[拒绝] 提案 {a.id} 已是 {p.get('status')}")
+
+    # ── 拒绝路径
+    if a.reject:
+        if not (a.why or "").strip() or len((a.why or "").strip()) < 6:
+            return die(9,
+                       "[拒绝] 拒绝提案必须写 --why（至少 6 字）。",
+                       "       不写理由的拒绝，执行方下一轮还会再提一次。",
+                       "       例：--reject --why \"这个路径属于另一个模块，"
+                       "该开新节点\"")
+        p["status"] = "rejected"
+        p["rejected_at"] = now()
+        p["rejected_by"] = a.by or "manager"
+        p["rejected_why"] = a.why.strip()
+        n.setdefault("review_log", []).append(
+            {"at": now(), "action": "reject-proposal", "by": p["rejected_by"],
+             "proposal": a.id, "why": p["rejected_why"]})
+        jsave(STATE, d)
+        print(f"OK  提案 [{a.id}] 已拒绝")
+        print(f"    理由：{p['rejected_why']}")
+        print(f"    执行方下一轮能看到这条理由（`layers {a.node}`）")
+        print(f"    契约路径未变：仍 {len(n.get('allowed_paths') or [])} 条")
+        return 0
 
     cur = list(n.get("allowed_paths") or [])
     add = [x for x in (p.get("add") or []) if x not in cur]
@@ -3784,6 +3815,18 @@ def derive_owner(n: dict) -> str:
         # 交过回收单 = 活交上来了，等人验收
         return "human"
 
+    # 有 open 提案 → 轮到人（2026-12-07 补的缺口）
+    #
+    # 原来这里不看 proposals，后果：**执行方提了"这条路径我漏了，要加进去"，
+    # owner 仍然判 agent** → 它以为还能继续干，但那条路径不在 allowed_paths 里，
+    # 一动手就被 workspace-check 判越界，两振出局。
+    # 提案就这么悬着，直到有人偶然跑 `layers` 才发现。
+    #
+    # 判据：提案的 status 是 `open` 就说明**它在等人采纳**。
+    # 这条和 receipts 是同一类：agent 把球踢给人了。
+    if any(p.get("status") == "open" for p in (n.get("proposals") or [])):
+        return "human"
+
     return "agent"
 
 
@@ -3826,6 +3869,9 @@ def cmd_owner(a) -> int:
         ("契约状态", n.get("state", "?"), n.get("state") != "active", "setup"),
         ("已有回收单", f"{len(n.get('receipts') or [])} 份",
          bool(n.get("receipts")), "human"),
+        ("待采纳提案",
+         f"{len([x for x in (n.get('proposals') or []) if x.get('status') == 'open'])} 条 open",
+         any(x.get("status") == "open" for x in (n.get("proposals") or [])), "human"),
     ]
     first_hit = None
     for name, val, hit, target in rows:
@@ -3853,6 +3899,13 @@ def cmd_owner(a) -> int:
             print("  回收单改不好：让它下次一起交，或 `skip`。")
         elif n.get("receipts"):
             print("  活交上来了：`receipts` 看回收单 → 审 → 验收。")
+        elif any(x.get("status") == "open" for x in (n.get("proposals") or [])):
+            _opens = [x.get("id") for x in (n.get("proposals") or [])
+                      if x.get("status") == "open"]
+            print(f"  **有 {len(_opens)} 条提案等你采纳**（{', '.join(_opens)}）：")
+            print(f"    看：orchestrate.py layers {a.node}")
+            print(f"    采纳：orchestrate.py adopt {a.node} --id {_opens[0]}")
+            print(f"    不采纳：给它写一句拒绝理由，别让它悬着。")
     elif o == "setup":
         print("## 该做什么（流程还没启动）\n")
         st = n.get("state")
@@ -4548,10 +4601,13 @@ def main() -> int:
                    help="同一轮内当场采纳（只允许增路径、不含删除）")
     p.set_defaults(fn=cmd_propose)
 
-    p = sub.add_parser("adopt", help="采纳提案，才真正进正式状态")
+    p = sub.add_parser("adopt", help="采纳（或拒绝）提案，让提案有出口")
     p.add_argument("node")
     p.add_argument("--id", required=True)
     p.add_argument("--by", default="manager")
+    p.add_argument("--reject", action="store_true",
+                   help="不采纳，标记为 rejected（必须配 --why）")
+    p.add_argument("--why", default=None, help="拒绝理由（--reject 时必填）")
     p.set_defaults(fn=cmd_adopt)
 
     p = sub.add_parser("dispatch-note",
