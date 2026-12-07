@@ -1,0 +1,32 @@
+{
+  "package": "acas-research",
+  "title": "调研结论",
+  "what": "为什么这样设计，别人怎么做的。",
+  "when": "想了解依据、想少走弯路。纯参考，不装也不影响。",
+  "features": [
+    {
+      "id": "research-six-projects",
+      "name": "六个开源项目结论",
+      "lines": 314,
+      "summary": "六个成熟项目，六个都没解决「它说做完了，我怎么知道真假」。"
+    },
+    {
+      "id": "research-os-lessons",
+      "name": "OS 项目教训",
+      "lines": 266,
+      "summary": "﻿# 从三个真实项目抽出的纪律"
+    },
+    {
+      "id": "research-concepts",
+      "name": "进阶概念",
+      "lines": 173,
+      "summary": "为什么：原来 contract-extend 让执行方直接改 allowedpaths = 自己扩权。"
+    },
+    {
+      "id": "research-when-to-split",
+      "name": "何时拆子代理/新开会话",
+      "lines": 221,
+      "summary": "1. 先拆子代理，再考虑新开会话 —— 成本差约 3 倍。"
+    }
+  ]
+}

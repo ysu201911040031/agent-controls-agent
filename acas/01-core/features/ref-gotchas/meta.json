@@ -1,0 +1,14 @@
+{
+  "id": "ref-gotchas",
+  "name": "踩坑记录",
+  "summary": [
+    "2026-12-06 我删过 state.json，19 条结论台账全丢，还没备份。",
+    "2026-12-07 已改成原子写 + 自动备份：jsave 先写 .tmp 再 os.replace，",
+    "并轮转 4 份 .bak。文件坏了 jload 自动从 .bak 恢复并报警；4 份全坏则中止命令。"
+  ],
+  "when": "要开始一次委托、要定契约、要看流程走到哪一步。",
+  "sources": [
+    "gotchas"
+  ],
+  "lines": 30
+}

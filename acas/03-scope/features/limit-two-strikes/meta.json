@@ -1,0 +1,13 @@
+{
+  "id": "limit-two-strikes",
+  "name": "两振出局",
+  "summary": [
+    "来自 ZeroLabs 的 2-Strike Triage Rule：",
+    "理由：第三次几乎必然还是失败，而每次重试都在烧 token。"
+  ],
+  "when": "要限死改动范围、担心无限套娃、担心烧穿预算。",
+  "sources": [
+    "two-strikes"
+  ],
+  "lines": 14
+}

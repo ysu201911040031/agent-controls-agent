@@ -1,0 +1,14 @@
+{
+  "id": "flow-dispatch",
+  "name": "流程 3-8 步（要草案/审/批/派单/验收/收尾）",
+  "summary": [
+    "先判断：契约是不是已经有人写好了？",
+    "contract-import 会做三件事：",
+    "1. 解析契约 → 写进 state.json"
+  ],
+  "when": "要开始一次委托、要定契约、要看流程走到哪一步。",
+  "sources": [
+    "flow-step-3-8"
+  ],
+  "lines": 129
+}

@@ -1,0 +1,14 @@
+{
+  "id": "research-six-projects",
+  "name": "六个开源项目结论",
+  "summary": [
+    "六个成熟项目，六个都没解决「它说做完了，我怎么知道真假」。",
+    "六家里唯一做对的是 mission-control 的一个反向做法：",
+    "并且写了测试把它钉死：it('no adapter claims evidence receipts that nothing produces yet')"
+  ],
+  "when": "想了解依据、想少走弯路。纯参考，不装也不影响。",
+  "sources": [
+    "six-projects-verdict"
+  ],
+  "lines": 314
+}

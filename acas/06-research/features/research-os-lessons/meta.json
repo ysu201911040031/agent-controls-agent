@@ -1,0 +1,14 @@
+{
+  "id": "research-os-lessons",
+  "name": "OS 项目教训",
+  "summary": [
+    "﻿# 从三个真实项目抽出的纪律",
+    "解决的问题：提示注入。",
+    "Qt 场景的外部输入恰恰最危险 —— 编译器报错输出、qmake 日志、Issue 正文"
+  ],
+  "when": "想了解依据、想少走弯路。纯参考，不装也不影响。",
+  "sources": [
+    "lessons-from-os-projects"
+  ],
+  "lines": 266
+}

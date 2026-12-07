@@ -1,0 +1,50 @@
+{
+  "package": "acas-scope",
+  "title": "范围授权",
+  "what": "它能动多大范围、能动多久、越界有什么后果。",
+  "when": "要限死改动范围、担心无限套娃、担心烧穿预算。",
+  "features": [
+    {
+      "id": "limit-depth",
+      "name": "层数熔断",
+      "lines": 23,
+      "summary": "它解决什么：执行方交回\"还要再派一个 agent 去做 X\"是最容易跑飞的。"
+    },
+    {
+      "id": "limit-budget",
+      "name": "预算上限",
+      "lines": 67,
+      "summary": "为什么改成自动（2026-12-07 诊断）："
+    },
+    {
+      "id": "limit-two-strikes",
+      "name": "两振出局",
+      "lines": 14,
+      "summary": "来自 ZeroLabs 的 2-Strike Triage Rule："
+    },
+    {
+      "id": "auth-worktree",
+      "name": "隔离工作区",
+      "lines": 33,
+      "summary": "为什么必须隔离（2026-12-06 实测教训）："
+    },
+    {
+      "id": "auth-external-text",
+      "name": "外部文字落文件",
+      "lines": 22,
+      "summary": "它解决什么：Qt 场景的外部输入恰恰最危险 —— 编译器报错、qmake 日志、"
+    },
+    {
+      "id": "auth-trust-score",
+      "name": "信任分（惩罚/加分/等级/衰减）",
+      "lines": 310,
+      "summary": "1. 初始 80 分（不是 100 —— 默认不完全信任），范围 0~120。"
+    },
+    {
+      "id": "flow-skip-record",
+      "name": "跳过留档",
+      "lines": 27,
+      "summary": "三种原因（必须选一个）："
+    }
+  ]
+}

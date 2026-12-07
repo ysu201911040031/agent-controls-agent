@@ -1,0 +1,20 @@
+{
+  "package": "acas-metrics",
+  "title": "度量与自优化",
+  "what": "这套规则到底有没有变好，人还需要管多少。",
+  "when": "想量化效果、想调规则、要看真实数据。",
+  "features": [
+    {
+      "id": "metric-score",
+      "name": "score 五信号评分",
+      "lines": 228,
+      "summary": "A Formalization of Recursive Self-Optimizing Generative Systems 给的是："
+    },
+    {
+      "id": "metric-real-data",
+      "name": "真实任务实测数据",
+      "lines": 311,
+      "summary": "「20 步」不是硬阈值。"
+    }
+  ]
+}

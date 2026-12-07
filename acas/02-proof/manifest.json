@@ -1,0 +1,38 @@
+{
+  "package": "acas-proof",
+  "title": "举证验收",
+  "what": "它说做完了，怎么证明是真的。",
+  "when": "执行方交活了、要给回收单定格式、要判断该谁动。",
+  "features": [
+    {
+      "id": "proof-three-checks",
+      "name": "举证三查",
+      "lines": 67,
+      "summary": "1. 它说做了的，有没有证据？"
+    },
+    {
+      "id": "proof-receipt",
+      "name": "结构化回收单",
+      "lines": 52,
+      "summary": "六字段（对齐主流 handoff 规范）："
+    },
+    {
+      "id": "proof-owner",
+      "name": "下一手归谁（三值）",
+      "lines": 55,
+      "summary": "这不是状态，是从事实算出来的（纯函数，所以永远不会和实际不一致）。"
+    },
+    {
+      "id": "proof-checkpoint",
+      "name": "检查点与回滚",
+      "lines": 40,
+      "summary": "什么时候拍：契约批准后（基线）/ 每完成一件 / merge 前。"
+    },
+    {
+      "id": "proof-failure",
+      "name": "失败处理",
+      "lines": 17,
+      "summary": "（无摘要）"
+    }
+  ]
+}

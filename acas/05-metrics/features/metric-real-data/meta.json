@@ -1,0 +1,14 @@
+{
+  "id": "metric-real-data",
+  "name": "真实任务实测数据",
+  "summary": [
+    "「20 步」不是硬阈值。",
+    "- turn 1 用 91 步做完一整页重写（16 参数 + 16 按钮 + 4 分组 + 命名 + 布局 + 截图 + 编译），",
+    "没有拆子代理，质量最好（自带 verifypageccoverview.py 13 项断言）"
+  ],
+  "when": "想量化效果、想调规则、要看真实数据。",
+  "sources": [
+    "real-task-data"
+  ],
+  "lines": 311
+}

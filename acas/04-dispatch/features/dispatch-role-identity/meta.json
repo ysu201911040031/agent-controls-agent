@@ -1,0 +1,14 @@
+{
+  "id": "dispatch-role-identity",
+  "name": "角色身份块",
+  "summary": [
+    "1. 两个真实会话的对照是决定性的：SESSION-C 跑了 4 个子代理全部 completed；",
+    "SESSION-B 的 agentTeam.tasks = []，全程单 agent 自己改。",
+    "2. 差别在派单形态：成功那个有 ownerName + writeScopes（一个子代理一个文件）；"
+  ],
+  "when": "要生成派单正文、要真分工定身份块。",
+  "sources": [
+    "role-identity"
+  ],
+  "lines": 291
+}

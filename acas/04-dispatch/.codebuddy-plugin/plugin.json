@@ -1,0 +1,6 @@
+{
+  "name": "acas-dispatch",
+  "description": "派单里的工具用法、角色身份块、按契约内容自动生成派单正文。",
+  "description_zh": "派单里的工具用法、角色身份块、按契约内容自动生成派单正文。",
+  "license": "MIT"
+}

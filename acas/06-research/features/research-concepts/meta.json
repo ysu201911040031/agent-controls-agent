@@ -1,0 +1,14 @@
+{
+  "id": "research-concepts",
+  "name": "进阶概念",
+  "summary": [
+    "为什么：原来 contract-extend 让执行方直接改 allowedpaths = 自己扩权。",
+    "现在它只能提案，采纳才进正式。",
+    "但为了不卡死，propose --auto-adopt 可当场采纳，条件是："
+  ],
+  "when": "想了解依据、想少走弯路。纯参考，不装也不影响。",
+  "sources": [
+    "concepts-advanced"
+  ],
+  "lines": 173
+}

@@ -1,0 +1,14 @@
+{
+  "id": "proof-checkpoint",
+  "name": "检查点与回滚",
+  "summary": [
+    "什么时候拍：契约批准后（基线）/ 每完成一件 / merge 前。",
+    "保留策略：最近 10 个 + 基线永远保留。",
+    "指纹 = 快照内容 + 产生它的代码版本（VERSION + orchestrate.py 的 sha256）。"
+  ],
+  "when": "执行方交活了、要给回收单定格式、要判断该谁动。",
+  "sources": [
+    "checkpoint-rollback"
+  ],
+  "lines": 40
+}

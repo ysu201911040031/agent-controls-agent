@@ -1,0 +1,68 @@
+{
+  "package": "acas-core",
+  "title": "契约内核",
+  "what": "契约怎么定、怎么批、怎么走完流程。",
+  "when": "要开始一次委托、要定契约、要看流程走到哪一步。",
+  "features": [
+    {
+      "id": "contract-us",
+      "name": "契约起草与状态机",
+      "lines": 80,
+      "summary": "需求方只说\"要什么、哪些绝不能碰\"；执行方自己写\"我打算改这些文件、这样算完成\"。"
+    },
+    {
+      "id": "contract-three-tiers",
+      "name": "三档条款强度",
+      "lines": 308,
+      "summary": "1. 三档的判据不是\"重要不重要\"，是【违反的代价 + 有没有替代方案】。"
+    },
+    {
+      "id": "contract-negotiate",
+      "name": "契约协商（起草/评审/批准）",
+      "lines": 275,
+      "summary": "1. 契约是\"执行方的承诺\"，不是\"需求方的指令\"。 我写 = 凭猜；执行方写 = 凭它真要动哪些文件。"
+    },
+    {
+      "id": "flow-autonomy",
+      "name": "自主档位三档",
+      "lines": 37,
+      "summary": "最后一行是重点：三档都不该用「进度汇报」打扰人。"
+    },
+    {
+      "id": "flow-init",
+      "name": "流程 0-2 步（建目录/判要不要契约/需求说明）",
+      "lines": 61,
+      "summary": "完成标准：六个子目录都在，且 00-需求/BRIEF.md 已开始填。"
+    },
+    {
+      "id": "flow-dispatch",
+      "name": "流程 3-8 步（要草案/审/批/派单/验收/收尾）",
+      "lines": 129,
+      "summary": "先判断：契约是不是已经有人写好了？"
+    },
+    {
+      "id": "mechanism-evidence",
+      "name": "证据落盘 + 三类熔断",
+      "lines": 220,
+      "summary": "为什么改（原来是 \"output\": out[:4000]）："
+    },
+    {
+      "id": "ref-commands",
+      "name": "命令与退出码全表",
+      "lines": 110,
+      "summary": "⚠️ 2/3/4 有重叠：判据是「错在输入还是错在状态」"
+    },
+    {
+      "id": "ref-gotchas",
+      "name": "踩坑记录",
+      "lines": 30,
+      "summary": "2026-12-06 我删过 state.json，19 条结论台账全丢，还没备份。"
+    },
+    {
+      "id": "ref-changelog",
+      "name": "变更记录",
+      "lines": 159,
+      "summary": "- v1.14 (2026-12-07)：实现 α/Ω 递归自优化（第 1-3 步）+ 吸收 2 条外部实践"
+    }
+  ]
+}

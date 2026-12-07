@@ -1,0 +1,14 @@
+{
+  "id": "metric-score",
+  "name": "score 五信号评分",
+  "summary": [
+    "A Formalization of Recursive Self-Optimizing Generative Systems 给的是：",
+    "它证明的是「会收敛」，不是「收敛到更好」。",
+    "- 收敛 = Gn 不再变化"
+  ],
+  "when": "想量化效果、想调规则、要看真实数据。",
+  "sources": [
+    "alpha-omega-loop"
+  ],
+  "lines": 228
+}
