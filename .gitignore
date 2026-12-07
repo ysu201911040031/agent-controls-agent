@@ -20,3 +20,6 @@ work/
 *.swp
 .DS_Store
 Thumbs.db
+
+# 参考副本：只读材料，不入库（43MB / 1121 文件）
+refs/
